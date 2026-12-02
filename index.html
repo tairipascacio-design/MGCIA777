@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ARES TRADING AI - Web3 Futures Combat Terminal</title>
+    <meta name="description" content="Terminal de trading táctico en Web3 futuros con IA autónoma, análisis de confluencias en vivo, radar táctico y ejecución on-chain real en Hyperliquid L1 y Arbitrum One." />
+    <meta property="og:title" content="ARES TRADING AI - Web3 Futures Combat Terminal" />
+    <meta property="og:description" content="Terminal de trading táctico en Web3 futuros con IA autónoma, análisis de confluencias en vivo, radar táctico y ejecución on-chain real en Hyperliquid L1 y Arbitrum One." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#05080c" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ARES-X" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,400;0,600;0,700;1,700&family=JetBrains+Mono:wght@400;500;700;800&family=Rajdhani:wght@500;600;700&display=swap"
+      rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
+    />
+  </head>
+  <body class="bg-[#05080c] text-slate-100 antialiased selection:bg-amber-500 selection:text-black">
+    <div id="root">
+      <div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#04070b;color:#22d3ee;font-family:monospace;padding:24px;text-align:center;">
+        <div style="font-size:20px;font-weight:bold;letter-spacing:0.18em;margin-bottom:8px;">ARES-X TERMINAL</div>
+        <div id="ares-boot-status" style="font-size:12px;color:#94a3b8;max-width:340px;line-height:1.5;">Sincronizando interfaz táctica Web3...</div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var isSecureWeb = location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+        if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && !isSecureWeb) {
+          try {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              for (var i = 0; i < regs.length; i++) regs[i].unregister();
+            });
+          } catch (e) {}
+        }
+        function reportBootError(msg) {
+          try {
+            window.__aresBootError = msg || 'Error de ejecución JS';
+            var el = document.getElementById('ares-boot-status');
+            if (el) el.textContent = 'Error de arranque: ' + window.__aresBootError;
+          } catch (e) {}
+        }
+        window.addEventListener('error', function (ev) {
+          if (ev && ev.message) {
+            reportBootError(ev.message);
+          } else if (ev && ev.target && ev.target.tagName === 'SCRIPT') {
+            reportBootError('No se pudo cargar módulo JS: ' + (ev.target.src || 'script'));
+          }
+        }, true);
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason;
+          var msg = (reason && reason.message) ? reason.message : String(reason || 'Promesa rechazada');
+          if (!window.__aresMounted) {
+            reportBootError(msg);
+          }
+        });
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
