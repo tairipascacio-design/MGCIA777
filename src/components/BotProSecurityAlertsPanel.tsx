@@ -6,8 +6,6 @@ import {
   XCircle,
   ShieldCheck,
   Bell,
-  Server,
-  CreditCard,
   Send,
 } from 'lucide-react';
 
@@ -100,11 +98,6 @@ export const BotProSecurityAlertsPanel: React.FC<BotProSecurityAlertsPanelProps>
   const [savingAlert, setSavingAlert] = useState(false);
   const [alertStatus, setAlertStatus] = useState<{ ok: boolean; message: string } | null>(null);
 
-  // License activation webhook tester
-  const [selectedTier, setSelectedTier] = useState<'STARTER' | 'PRO' | 'INSTITUTIONAL'>(license.tier);
-  const [activatingLic, setActivatingLic] = useState(false);
-  const [licMessage, setLicMessage] = useState<string | null>(null);
-
   const handleTestApiConnection = async (e: React.FormEvent) => {
     e.preventDefault();
     setTestingApi(true);
@@ -188,32 +181,6 @@ export const BotProSecurityAlertsPanel: React.FC<BotProSecurityAlertsPanelProps>
       onAppendLog('ALERT', 'ERROR', msg);
     } finally {
       setSavingAlert(false);
-    }
-  };
-
-  const handleActivateLicenseWebhook = async () => {
-    setActivatingLic(true);
-    setLicMessage(null);
-    try {
-      const res = await fetch('/api/bot-pro/license/webhook', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          tier: selectedTier,
-          paymentProvider: 'STRIPE_WEBHOOK',
-          eventType: 'checkout.session.completed',
-        }),
-      });
-      const data = await safeReadJson(res, 'License Webhook');
-      if (data?.ok && data?.license) {
-        onLicenseUpdated(data.license);
-        setLicMessage(data.message);
-        onAppendLog('SECURITY', 'SUCCESS', data.message);
-      }
-    } catch (err: any) {
-      setLicMessage(err?.message || 'Error en webhook de licencia.');
-    } finally {
-      setActivatingLic(false);
     }
   };
 
@@ -462,57 +429,6 @@ export const BotProSecurityAlertsPanel: React.FC<BotProSecurityAlertsPanelProps>
               {alertStatus.message}
             </p>
           )}
-        </div>
-
-        {/* Cloud Worker Isolation & License Activation Webhook */}
-        <div className="bg-[#050a11] border border-slate-800 rounded p-4 space-y-3">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-            <div className="flex items-center gap-2">
-              <Server className="w-4 h-4 text-emerald-400" />
-              <h3 className="text-sm font-semibold text-white">Worker Aislado y Licencia</h3>
-            </div>
-            <span className="text-xs font-mono text-emerald-400">
-              {license.tier} · {license.status}
-            </span>
-          </div>
-
-          <div className="text-xs text-slate-300 space-y-1 font-mono tabular-nums">
-            <div className="flex justify-between">
-              <span className="text-slate-400">Contenedor dedicado:</span>
-              <span>{license.workerContainerId}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Clave de licencia:</span>
-              <span>{license.licenseKey}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-slate-400">Activación pasarela:</span>
-              <span>{license.paymentProvider}</span>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 pt-1">
-            <select
-              aria-label="Nivel de licencia"
-              value={selectedTier}
-              onChange={(e) => setSelectedTier(e.target.value as any)}
-              className="bg-[#09121e] border border-slate-700 rounded px-2.5 py-1.5 text-white text-xs flex-1"
-            >
-              <option value="STARTER">Starter (1 Worker · 1 Estrategia)</option>
-              <option value="PRO">Pro (Worker Aislado · 3 Estrategias)</option>
-              <option value="INSTITUTIONAL">Institutional (Multi-Cuenta + OMS)</option>
-            </select>
-            <button
-              type="button"
-              disabled={activatingLic}
-              onClick={handleActivateLicenseWebhook}
-              className="px-3 py-1.5 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <CreditCard className="w-3.5 h-3.5" />
-              <span>Activar vía Webhook</span>
-            </button>
-          </div>
-          {licMessage && <p className="text-xs text-emerald-300">{licMessage}</p>}
         </div>
       </div>
     </div>

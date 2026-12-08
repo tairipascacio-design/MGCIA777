@@ -38,6 +38,7 @@ import {
   getEthereumProvider,
 } from './utils/web3Wallet';
 import { HyperliquidExchangeService } from './utils/hyperliquidExchange';
+import { fetchHyperliquidDirectInfo } from './utils/hyperliquidDirectClient';
 import {
   EMPTY_ONCHAIN_SNAPSHOT,
   OnChainPositionsSnapshot,
@@ -309,26 +310,55 @@ function AresTerminalWorkspace({
     return p && (p === 'HYPERLIQUID' || p === 'GMX_V2' || p === 'DYDX') ? p : 'HYPERLIQUID';
   });
 
-  // Web3 Wallet / MetaMask State (ONLY public address may be cached per uid; Agent L1 stays in volatile RAM)
+  // Web3 Wallet / MetaMask State with anti-zero shielded rehydration
   const [walletState, setWalletState] = useState<Web3WalletState>(() => {
-    const saved =
-      getUserScopedItem(uid, 'imported_address') ||
-      initialPersistedState?.walletAddress ||
-      null;
+    let saved = null;
+    try {
+      saved = localStorage.getItem('aresx_wallet_address');
+      if (!saved) saved = getUserScopedItem(uid, 'imported_address');
+      if (!saved) saved = initialPersistedState?.walletAddress || null;
+    } catch {}
+
+    let cachedL1: any = null;
+    try {
+      const rawL1 = localStorage.getItem('aresx_last_l1_state');
+      if (rawL1) cachedL1 = JSON.parse(rawL1);
+    } catch {}
+
     if (saved && /^0x[0-9a-fA-F]{40}$/.test(saved)) {
+      const hlState = cachedL1?.hyperliquid || null;
+      const eq = Number(hlState?.withdrawable ?? hlState?.accountValue ?? 0);
       return {
         ...DEFAULT_WALLET_STATE,
         address: saved,
         isConnected: true,
         isImported: true,
-        usdcBalance: '0.00 USDC',
+        usdcBalance: eq > 0 ? `${eq.toFixed(2)} USDC` : '0.00 USDC',
+        hyperliquidState: hlState,
       };
     }
     return DEFAULT_WALLET_STATE;
   });
 
-  // 100% On-Chain Single Source of Truth Snapshot (Hyperliquid clearinghouseState ONLY — zero local positions)
-  const [onChainSnapshot, setOnChainSnapshot] = useState<OnChainPositionsSnapshot>(EMPTY_ONCHAIN_SNAPSHOT);
+  // 100% On-Chain Single Source of Truth Snapshot with anti-zero rehydration
+  const [onChainSnapshot, setOnChainSnapshot] = useState<OnChainPositionsSnapshot>(() => {
+    try {
+      const rawL1 = localStorage.getItem('aresx_last_l1_state');
+      if (rawL1) {
+        const parsed = JSON.parse(rawL1);
+        if (parsed?.hyperliquid) {
+          return {
+            ...EMPTY_ONCHAIN_SNAPSHOT,
+            isReconnecting: false,
+            lastSyncedAt: parsed.timestamp || Date.now(),
+            rawAssetPositions: parsed.hyperliquid.positions || [],
+            openOrders: parsed.hyperliquid.openOrders || [],
+          };
+        }
+      }
+    } catch {}
+    return EMPTY_ONCHAIN_SNAPSHOT;
+  });
   const [closedCount, setClosedCount] = useState<number>(
     () => initialPersistedState?.closedCount ?? 0
   );
@@ -543,11 +573,15 @@ function AresTerminalWorkspace({
     return () => clearInterval(oracleTimer);
   }, [updateOracleCalculations]);
 
-  // Import or silently refresh wallet address (Hyperliquid L1 + Arbitrum One real sync)
+  // Import or silently refresh wallet address (Hyperliquid L1 Direct + Arbitrum One fallback)
   const handleImportWallet = useCallback(
     async (address: string, silent = false): Promise<boolean> => {
       if (isLoggingOutRef.current) return false;
       if (!address || !address.trim()) {
+        try {
+          localStorage.removeItem('aresx_wallet_address');
+          localStorage.removeItem('aresx_last_l1_state');
+        } catch {}
         removeUserScopedItem(uid, 'imported_address');
         setWalletState({
           ...DEFAULT_WALLET_STATE,
@@ -556,16 +590,50 @@ function AresTerminalWorkspace({
         return false;
       }
       try {
-        const res = await fetch('/api/wallet/sync-imported', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ address }),
-        });
-        if (isLoggingOutRef.current) return false;
-        const data = await safeReadJson(res, 'Wallet Sync');
-        if (!res.ok) {
-          throw new Error(data?.error || 'Error al sincronizar billetera');
+        let data: any = null;
+        let syncSuccess = false;
+        try {
+          const res = await fetch('/api/wallet/sync-imported', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ address }),
+          });
+          const contentType = res.headers.get('content-type') || '';
+          if (res.ok && contentType.includes('application/json')) {
+            const parsed = await safeReadJson(res, 'Wallet Sync');
+            if (parsed?.success) {
+              data = parsed;
+              syncSuccess = true;
+            }
+          }
+        } catch {}
+
+        if (!syncSuccess) {
+          // Direct fallback to Hyperliquid Mainnet Info API (no proxy 503 HTML issues)
+          const [chState, opOrders] = await Promise.all([
+            fetchHyperliquidDirectInfo({ type: 'clearinghouseState', user: address }),
+            fetchHyperliquidDirectInfo({ type: 'openOrders', user: address }),
+          ]);
+          data = {
+            success: true,
+            address,
+            ethBalance: '0.0000 ETH',
+            arbUsdcBalance: '0.00 USDC',
+            hyperliquid: {
+              accountValue: parseFloat(chState?.marginSummary?.accountValue || '0'),
+              totalRawUsd: parseFloat(chState?.marginSummary?.totalRawUsd || '0'),
+              withdrawable: parseFloat(chState?.withdrawable || '0'),
+              totalMarginUsed: parseFloat(chState?.marginSummary?.totalMarginUsed || '0'),
+              positions: chState?.assetPositions || [],
+              openOrders: Array.isArray(opOrders) ? opOrders : [],
+              recentFills: [],
+              registeredAgents: [],
+            },
+          };
         }
+
+        if (isLoggingOutRef.current) return false;
+
         const hlWithdrawable = Number(data?.hyperliquid?.withdrawable ?? 0);
         const hlEquity = Number(data?.hyperliquid?.accountValue ?? 0);
         const availableReal = hlWithdrawable > 0 ? hlWithdrawable : hlEquity;
@@ -573,6 +641,20 @@ function AresTerminalWorkspace({
           minimumFractionDigits: 2,
           maximumFractionDigits: 2,
         })} USDC`;
+
+        try {
+          localStorage.setItem('aresx_wallet_address', data.address);
+          localStorage.setItem(
+            'aresx_last_l1_state',
+            JSON.stringify({
+              address: data.address,
+              hyperliquid: data.hyperliquid,
+              ethBalance: data.ethBalance,
+              arbUsdcBalance: data.arbUsdcBalance,
+              timestamp: Date.now(),
+            })
+          );
+        } catch {}
 
         setUserScopedItem(uid, 'imported_address', data.address);
         const registeredAgents: any[] = Array.isArray(data?.hyperliquid?.registeredAgents)
@@ -610,8 +692,8 @@ function AresTerminalWorkspace({
             address: data.address,
             chainId: 42161,
             chainName: 'Arbitrum One / Hyperliquid L1',
-            ethBalance: data.ethBalance || '0.0000 ETH',
-            arbUsdcBalance: data.arbUsdcBalance || '0.00 USDC',
+            ethBalance: data.ethBalance || prev.ethBalance || '0.0000 ETH',
+            arbUsdcBalance: data.arbUsdcBalance || prev.arbUsdcBalance || '0.00 USDC',
             usdcBalance: formattedUsdc,
             isAuthorized: true,
             isImported: true,
@@ -632,7 +714,33 @@ function AresTerminalWorkspace({
         }
         return true;
       } catch (e: any) {
-        // Fail-Closed freeze: preserve last confirmed real positions and flag Reconectando...
+        // Anti-Zero Rule: Never wipe equity or positions to 0 on sync error; preserve last valid cached L1 state
+        try {
+          const cachedLast = localStorage.getItem('aresx_last_l1_state');
+          if (cachedLast) {
+            const parsed = JSON.parse(cachedLast);
+            if (parsed?.hyperliquid) {
+              const cachedEq = Number(parsed.hyperliquid.withdrawable || parsed.hyperliquid.accountValue || 0);
+              setWalletState((prev) => ({
+                ...prev,
+                isConnected: true,
+                address: address,
+                usdcBalance: `${cachedEq.toFixed(2)} USDC`,
+                hyperliquidState: parsed.hyperliquid,
+              }));
+              setOnChainSnapshot((prev) =>
+                resolveOnChainPositionsSnapshot(prev, {
+                  type: 'SYNC_SUCCESS',
+                  walletAddress: address,
+                  rawAssetPositions: parsed.hyperliquid.positions || [],
+                  openOrders: parsed.hyperliquid.openOrders || [],
+                  liveAssets: assetsRef.current,
+                })
+              );
+            }
+          }
+        } catch {}
+
         setOnChainSnapshot((prev) =>
           resolveOnChainPositionsSnapshot(prev, {
             type: 'SYNC_ERROR',
@@ -643,7 +751,7 @@ function AresTerminalWorkspace({
         if (!silent) {
           setTerminalNotice({
             type: 'error',
-            message: `Error al sincronizar billetera L1: ${e?.message || e}`,
+            message: `Error de enlace L1 (manteniendo último estado seguro): ${e?.message || e}`,
           });
         }
         return false;
