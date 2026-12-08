@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -23,8 +24,22 @@ import {
   postHyperliquidExchange,
   postArbitrumRpc,
   getTransportRedundancyTelemetry,
+  HL_INFO_ENDPOINTS,
+  HL_EXCHANGE_ENDPOINTS,
+  HL_WS_ENDPOINTS,
+  ARB_RPC_ENDPOINTS,
 } from './server/hyperliquidTransport.ts';
 import { cloudSweepEngine } from './server/cloudSweepEngine.ts';
+import {
+  encryptSecretAes256Gcm,
+  decryptSecretAes256Gcm,
+  maskSecret,
+  validateApiCredentialPermissions,
+  isAllowedAlertDestination,
+  loadBotProState,
+  saveBotProState,
+  sanitizeBotProStateForClient,
+} from './server/botProVault.ts';
 
 dotenv.config();
 
@@ -1134,7 +1149,6 @@ app.post('/api/memory/save-state', (req, res) => {
       isAiAutonomyEnabled,
       closedCount,
       totalRealizedPnl,
-      openPositions,
     } = req.body;
 
     const updated = savePersistedMemory({
@@ -1149,7 +1163,7 @@ app.post('/api/memory/save-state', (req, res) => {
       closedCount: typeof closedCount === 'number' ? closedCount : current.closedCount,
       totalRealizedPnl:
         typeof totalRealizedPnl === 'number' ? totalRealizedPnl : current.totalRealizedPnl,
-      openPositions: Array.isArray(openPositions) ? openPositions : current.openPositions,
+      openPositions: [],
     });
 
     res.json({ success: true, memory: updated });
@@ -1338,6 +1352,576 @@ app.post('/api/cloud/arm', (req, res) => {
 app.post('/api/cloud/disarm', (_req, res) => {
   const armed = cloudSweepEngine.disarmCloudEngine();
   res.json({ ok: true, armedState: armed });
+});
+
+// =========================================================================
+// BOT PRO COMMERCIAL ARCHITECTURE ENDPOINTS (OMS, AES-256-GCM VAULT, ALERTS, LICENSE)
+// =========================================================================
+
+app.get('/api/bot-pro/state', (_req, res) => {
+  const state = loadBotProState();
+  res.json(sanitizeBotProStateForClient(state));
+});
+
+app.post('/api/bot-pro/state', (req, res) => {
+  try {
+    const current = loadBotProState();
+    const { liveState } = req.body || {};
+    if (liveState && typeof liveState === 'object') {
+      current.liveState = {
+        ...current.liveState,
+        mode: 'LIVE',
+        engineRunning: Boolean(liveState.engineRunning),
+        dailyStartEquityUsd:
+          Number(liveState.dailyStartEquityUsd) >= 0
+            ? Number(liveState.dailyStartEquityUsd)
+            : current.liveState.dailyStartEquityUsd,
+        highWaterMarkUsd:
+          Number(liveState.highWaterMarkUsd) >= 0
+            ? Number(liveState.highWaterMarkUsd)
+            : current.liveState.highWaterMarkUsd,
+        logs: Array.isArray(liveState.logs) ? liveState.logs : current.liveState.logs,
+      };
+    }
+    const saved = saveBotProState(current);
+    res.json({ ok: true, state: sanitizeBotProStateForClient(saved) });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Error persistiendo estado Bot Pro.' });
+  }
+});
+
+// Live Connection Verification & Cryptographic Proof across Hyperliquid L1, WS 24/7, Exchange & Arbitrum One
+async function runLiveConnectionDiagnostics(rawWalletAddress?: string) {
+  const checkedAt = Date.now();
+  const checkedAtIso = new Date(checkedAt).toISOString();
+  const cleanWallet =
+    typeof rawWalletAddress === 'string' && /^0x[0-9a-fA-F]{40}$/.test(rawWalletAddress.trim())
+      ? rawWalletAddress.trim()
+      : null;
+
+  // 1. Hyperliquid L1 Info API (allMids + meta universe)
+  const infoProbe = (async () => {
+    const t0 = Date.now();
+    try {
+      const [mids, meta] = await Promise.all([
+        postHyperliquidInfo({ type: 'allMids' }),
+        postHyperliquidInfo({ type: 'meta' }),
+      ]);
+      const latencyMs = Date.now() - t0;
+      const universeCount = Array.isArray(meta?.universe) ? meta.universe.length : 0;
+      const btcMid = Number(mids?.BTC || 0);
+      const ethMid = Number(mids?.ETH || 0);
+      const solMid = Number(mids?.SOL || 0);
+      const hypeMid = Number(mids?.HYPE || 0);
+      const ok = btcMid > 0 && universeCount > 0;
+      return {
+        id: 'HYPERLIQUID_INFO',
+        name: 'Hyperliquid L1 Info API',
+        endpoint: HL_INFO_ENDPOINTS[0] || 'https://api.hyperliquid.xyz/info',
+        status: ok ? 'CONNECTED' : 'DEGRADED',
+        ok,
+        latencyMs,
+        proof: ok
+          ? `BTC $${btcMid.toLocaleString('en-US', { minimumFractionDigits: 2 })} · ETH $${ethMid.toLocaleString('en-US', { minimumFractionDigits: 2 })} · ${universeCount} mercados perp activos`
+          : 'Sin respuesta válida de precios L1',
+        details: {
+          btcMid,
+          ethMid,
+          solMid,
+          hypeMid,
+          marketsCount: universeCount,
+          route: getTransportRedundancyTelemetry().activeRoute,
+        },
+      };
+    } catch (err: any) {
+      return {
+        id: 'HYPERLIQUID_INFO',
+        name: 'Hyperliquid L1 Info API',
+        endpoint: HL_INFO_ENDPOINTS[0] || 'https://api.hyperliquid.xyz/info',
+        status: 'ERROR',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        proof: err?.message || 'Error consultando Hyperliquid /info',
+        details: null,
+      };
+    }
+  })();
+
+  // 2. Hyperliquid L1 Exchange Matching Engine reachability probe
+  const exchangeProbe = (async () => {
+    const endpoint = HL_EXCHANGE_ENDPOINTS[0] || 'https://api.hyperliquid.xyz/exchange';
+    const t0 = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'ping_connectivity_probe' }),
+        signal: controller.signal,
+      });
+      const latencyMs = Date.now() - t0;
+      const rawText = (await resp.text()).slice(0, 140);
+      // Hyperliquid /exchange returns HTTP 200 or 422/400 JSON/text for probe payloads (proving live TLS + engine reachability)
+      const ok = resp.status >= 200 && resp.status < 500;
+      return {
+        id: 'HYPERLIQUID_EXCHANGE',
+        name: 'Hyperliquid L1 Exchange Engine',
+        endpoint,
+        status: ok ? 'CONNECTED' : 'DEGRADED',
+        ok,
+        latencyMs,
+        proof: `TLS OK · HTTP ${resp.status} en ${latencyMs}ms · Motor L1 listo para órdenes firmadas`,
+        details: {
+          httpStatus: resp.status,
+          sampleResponse: rawText,
+          poolSize: HL_EXCHANGE_ENDPOINTS.length,
+        },
+      };
+    } catch (err: any) {
+      return {
+        id: 'HYPERLIQUID_EXCHANGE',
+        name: 'Hyperliquid L1 Exchange Engine',
+        endpoint,
+        status: 'ERROR',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        proof: err?.message || 'No se pudo contactar /exchange',
+        details: null,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  // 3. Arbitrum One Mainnet JSON-RPC (eth_blockNumber + eth_chainId)
+  const arbitrumProbe = (async () => {
+    const t0 = Date.now();
+    try {
+      const [blockRes, chainRes] = await Promise.all([
+        postArbitrumRpc({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }),
+        postArbitrumRpc({ jsonrpc: '2.0', id: 2, method: 'eth_chainId', params: [] }),
+      ]);
+      const latencyMs = Date.now() - t0;
+      const blockHex = String(blockRes?.result || '0x0');
+      const chainHex = String(chainRes?.result || '0x0');
+      const blockNumber = parseInt(blockHex, 16) || 0;
+      const chainId = parseInt(chainHex, 16) || 0;
+      const ok = blockNumber > 0 && chainId === 42161;
+      return {
+        id: 'ARBITRUM_RPC',
+        name: 'Arbitrum One Mainnet RPC',
+        endpoint: ARB_RPC_ENDPOINTS[0] || 'https://arb1.arbitrum.io/rpc',
+        status: ok ? 'CONNECTED' : 'DEGRADED',
+        ok,
+        latencyMs,
+        proof: ok
+          ? `Bloque real #${blockNumber.toLocaleString('en-US')} · Chain ID ${chainId} (${chainHex})`
+          : `Respuesta RPC inválida (${blockHex})`,
+        details: {
+          blockNumber,
+          blockHex,
+          chainId,
+          chainHex,
+          poolSize: ARB_RPC_ENDPOINTS.length,
+        },
+      };
+    } catch (err: any) {
+      return {
+        id: 'ARBITRUM_RPC',
+        name: 'Arbitrum One Mainnet RPC',
+        endpoint: ARB_RPC_ENDPOINTS[0] || 'https://arb1.arbitrum.io/rpc',
+        status: 'ERROR',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        proof: err?.message || 'Error consultando RPC de Arbitrum One',
+        details: null,
+      };
+    }
+  })();
+
+  // 4. Optional On-Chain Hyperliquid Wallet Clearinghouse Probe
+  const walletProbe = (async () => {
+    if (!cleanWallet) {
+      return {
+        id: 'HYPERLIQUID_WALLET',
+        name: 'Cuenta On-Chain Hyperliquid L1',
+        endpoint: HL_INFO_ENDPOINTS[0] || 'https://api.hyperliquid.xyz/info',
+        status: 'AWAITING_WALLET',
+        ok: false,
+        latencyMs: 0,
+        proof: 'Conecta tu wallet 0x o Agent L1 para auditar saldo real, margen y posiciones on-chain.',
+        details: null,
+      };
+    }
+    const t0 = Date.now();
+    try {
+      const [ch, openOrders] = await Promise.all([
+        postHyperliquidInfo({ type: 'clearinghouseState', user: cleanWallet }),
+        postHyperliquidInfo({ type: 'openOrders', user: cleanWallet }),
+      ]);
+      const latencyMs = Date.now() - t0;
+      const accountValue = Number(parseFloat(ch?.marginSummary?.accountValue || '0') || 0);
+      const withdrawable = Number(parseFloat(ch?.withdrawable || '0') || 0);
+      const activePos = Array.isArray(ch?.assetPositions)
+        ? ch.assetPositions.filter((p: any) => Math.abs(parseFloat(p?.position?.szi || '0')) > 0).length
+        : 0;
+      const ordersCount = Array.isArray(openOrders) ? openOrders.length : 0;
+      return {
+        id: 'HYPERLIQUID_WALLET',
+        name: 'Cuenta On-Chain Hyperliquid L1',
+        endpoint: cleanWallet,
+        status: 'CONNECTED',
+        ok: true,
+        latencyMs,
+        proof: `Equity real $${accountValue.toFixed(2)} USDC · Disponible $${withdrawable.toFixed(2)} · ${activePos} pos / ${ordersCount} órd`,
+        details: {
+          walletAddress: cleanWallet,
+          accountValue,
+          withdrawable,
+          openPositionsCount: activePos,
+          openOrdersCount: ordersCount,
+        },
+      };
+    } catch (err: any) {
+      return {
+        id: 'HYPERLIQUID_WALLET',
+        name: 'Cuenta On-Chain Hyperliquid L1',
+        endpoint: cleanWallet,
+        status: 'ERROR',
+        ok: false,
+        latencyMs: Date.now() - t0,
+        proof: err?.message || 'Error leyendo clearinghouseState L1',
+        details: null,
+      };
+    }
+  })();
+
+  const [infoResult, exchangeResult, arbitrumResult, walletResult] = await Promise.all([
+    infoProbe,
+    exchangeProbe,
+    arbitrumProbe,
+    walletProbe,
+  ]);
+
+  // 5. Persistent Hyperliquid L1 WebSocket 24/7 (live server telemetry)
+  const cloudSnap = cloudSweepEngine.getPublicSnapshot();
+  const telemetry = getTransportRedundancyTelemetry();
+  const wsAgeMs = cloudSnap.lastWsUpdateAt ? Math.max(0, Date.now() - cloudSnap.lastWsUpdateAt) : null;
+  const wsOk = Boolean(cloudSnap.wsConnected && !cloudSnap.dataStale);
+  const wsEndpointHealth = telemetry.endpoints.find((e) => e.kind === 'HL_WS');
+  const wsResult = {
+    id: 'HYPERLIQUID_WS',
+    name: 'Hyperliquid L1 WebSocket 24/7',
+    endpoint: HL_WS_ENDPOINTS[0] || 'wss://api.hyperliquid.xyz/ws',
+    status: wsOk ? 'CONNECTED' : cloudSnap.wsConnected ? 'DEGRADED' : 'ERROR',
+    ok: wsOk,
+    latencyMs: wsEndpointHealth?.latencyMs || 0,
+    proof: wsOk
+      ? `Stream activo · Último tick hace ${wsAgeMs}ms · Ruta ${telemetry.activeRoute} · Failovers: ${telemetry.failoverCount}`
+      : 'WebSocket desconectado o en reconexión automática',
+    details: {
+      wsConnected: cloudSnap.wsConnected,
+      dataStale: cloudSnap.dataStale,
+      lastTickAgeMs: wsAgeMs,
+      activeRoute: telemetry.activeRoute,
+      failoverCount: telemetry.failoverCount,
+    },
+  };
+
+  const persisted = loadBotProState();
+  const channels = [infoResult, wsResult, exchangeResult, arbitrumResult, walletResult];
+  const coreHealthy = infoResult.ok && wsResult.ok && exchangeResult.ok && arbitrumResult.ok;
+
+  const proofPayload = {
+    checkedAt,
+    checkedAtIso,
+    coreHealthy,
+    channels,
+    vault: {
+      encryption: 'AES-256-GCM',
+      credentialConfigured: Boolean(persisted.credential),
+      maskedKey: persisted.credential?.maskedKey || null,
+      withdrawStrictlyBlocked: true,
+      workerContainerId: persisted.license.workerContainerId,
+    },
+  };
+
+  const proofHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(proofPayload))
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    ...proofPayload,
+    proofHash,
+  };
+}
+
+app.get('/api/bot-pro/live-diagnostics', async (req, res) => {
+  try {
+    const wallet = typeof req.query.wallet === 'string' ? req.query.wallet : undefined;
+    const report = await runLiveConnectionDiagnostics(wallet);
+    res.json(report);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Error ejecutando verificación de conexiones en vivo.' });
+  }
+});
+
+app.post('/api/bot-pro/live-diagnostics', async (req, res) => {
+  try {
+    const { walletAddress } = req.body || {};
+    const report = await runLiveConnectionDiagnostics(walletAddress);
+    res.json(report);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Error ejecutando verificación de conexiones en vivo.' });
+  }
+});
+
+app.post('/api/bot-pro/ws-reconnect', async (_req, res) => {
+  try {
+    const action = cloudSweepEngine.forceReconnectWs();
+    await new Promise((r) => setTimeout(r, 1200));
+    const snap = cloudSweepEngine.getPublicSnapshot();
+    res.json({
+      ok: true,
+      ...action,
+      wsConnected: snap.wsConnected,
+      dataStale: snap.dataStale,
+      lastWsUpdateAt: snap.lastWsUpdateAt,
+      message: snap.wsConnected
+        ? `WebSocket L1 reconectado y recibiendo ticks en vivo (${action.endpoint}).`
+        : 'Reconexión de WebSocket L1 iniciada; sincronizando handshake.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, message: err?.message || 'Error reconectando WebSocket L1.' });
+  }
+});
+
+// Test & encrypt API credentials with AES-256-GCM (strictly rejects Withdraw permission)
+app.post('/api/bot-pro/credentials/test', async (req, res) => {
+  try {
+    const {
+      exchange = 'HYPERLIQUID',
+      label = 'Cuenta Principal Futuros',
+      apiKey = '',
+      apiSecret = '',
+      walletAddress = '',
+      permissions = { canRead: true, canTrade: true, canWithdraw: false },
+      persist = true,
+    } = req.body || {};
+
+    const validation = validateApiCredentialPermissions({
+      apiKey,
+      apiSecret,
+      permissions,
+    });
+
+    // Live exchange connectivity + optional balance check on Hyperliquid L1
+    let exchangeReachable = false;
+    let liveLatencyMs = 0;
+    let detectedBalanceUsd: number | null = null;
+    try {
+      const t0 = Date.now();
+      const mids = await postHyperliquidInfo({ type: 'allMids' });
+      liveLatencyMs = Date.now() - t0;
+      exchangeReachable = Boolean(mids && (mids.BTC || mids.ETH));
+      if (walletAddress && typeof walletAddress === 'string' && /^0x[0-9a-fA-F]{40}$/.test(walletAddress.trim())) {
+        const ch = await postHyperliquidInfo({ type: 'clearinghouseState', user: walletAddress.trim() });
+        if (ch?.marginSummary?.accountValue !== undefined) {
+          detectedBalanceUsd = Number(parseFloat(ch.marginSummary.accountValue) || 0);
+        }
+      }
+    } catch {
+      exchangeReachable = false;
+    }
+
+    if (!validation.accepted) {
+      return res.status(validation.httpStatus).json({
+        ok: false,
+        checks: {
+          ...validation.checks,
+          exchangeReachable,
+          liveLatencyMs,
+          detectedBalanceUsd,
+        },
+        message: validation.message,
+      });
+    }
+
+    let savedRecord = null;
+    if (persist) {
+      const current = loadBotProState();
+      const encryptedApiKey = encryptSecretAes256Gcm(String(apiKey).trim());
+      const encryptedApiSecret = encryptSecretAes256Gcm(String(apiSecret).trim());
+      current.credential = {
+        exchange,
+        label: String(label || 'Cuenta Principal').slice(0, 60),
+        maskedKey: maskSecret(String(apiKey)),
+        permissions: {
+          canRead: Boolean(permissions.canRead),
+          canTrade: true,
+          canWithdraw: false,
+        },
+        encryptedApiKey,
+        encryptedApiSecret,
+        verifiedAt: Date.now(),
+      };
+      const persisted = saveBotProState(current);
+      savedRecord = sanitizeBotProStateForClient(persisted).credential;
+    }
+
+    return res.json({
+      ok: true,
+      checks: {
+        ...validation.checks,
+        exchangeReachable,
+        liveLatencyMs,
+        detectedBalanceUsd,
+      },
+      credential: savedRecord,
+      message: validation.message,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, message: err?.message || 'Error probando credenciales API.' });
+  }
+});
+
+// Save & test outbound Discord / Telegram webhook alerts
+app.post('/api/bot-pro/alerts/config', async (req, res) => {
+  try {
+    const {
+      provider = 'DISCORD',
+      enabled = true,
+      webhookOrToken = '',
+      telegramChatId = '',
+      notifyOnOpen = true,
+      notifyOnClose = true,
+      notifyOnCircuitBreaker = true,
+      notifyOnApiError = true,
+      sendTest = false,
+      testMessage = 'ARES-X Bot Pro: Alerta de prueba verificada correctamente.',
+    } = req.body || {};
+
+    const cleanProvider: 'DISCORD' | 'TELEGRAM' = provider === 'TELEGRAM' ? 'TELEGRAM' : 'DISCORD';
+    const current = loadBotProState();
+    const rawTarget = String(webhookOrToken || '').trim();
+
+    if (rawTarget) {
+      if (!isAllowedAlertDestination(cleanProvider, rawTarget)) {
+        return res.status(400).json({
+          ok: false,
+          message:
+            cleanProvider === 'DISCORD'
+              ? 'URL inválida: debe ser un Webhook oficial de Discord (https://discord.com/api/webhooks/...).'
+              : 'Token de Telegram inválido: usa el formato de BotFather (123456789:ABCdef...).',
+        });
+      }
+      current.alertChannel.encryptedWebhookOrToken = encryptSecretAes256Gcm(rawTarget);
+      current.alertChannel.maskedTarget = maskSecret(rawTarget);
+    }
+
+    current.alertChannel.provider = cleanProvider;
+    current.alertChannel.enabled = Boolean(enabled);
+    current.alertChannel.notifyOnOpen = Boolean(notifyOnOpen);
+    current.alertChannel.notifyOnClose = Boolean(notifyOnClose);
+    current.alertChannel.notifyOnCircuitBreaker = Boolean(notifyOnCircuitBreaker);
+    current.alertChannel.notifyOnApiError = Boolean(notifyOnApiError);
+    if (cleanProvider === 'TELEGRAM') {
+      current.alertChannel.telegramChatId = String(telegramChatId || current.alertChannel.telegramChatId || '').trim();
+    }
+
+    let delivered = false;
+    let deliveryMessage = 'Configuración de alertas guardada cifrada (AES-256-GCM).';
+
+    if (sendTest) {
+      if (!current.alertChannel.encryptedWebhookOrToken) {
+        return res.status(400).json({
+          ok: false,
+          message: 'Ingresa un Webhook de Discord o Token de Bot de Telegram antes de enviar una prueba.',
+        });
+      }
+      const decryptedTarget = decryptSecretAes256Gcm(current.alertChannel.encryptedWebhookOrToken);
+      try {
+        if (cleanProvider === 'DISCORD') {
+          const r = await fetch(decryptedTarget, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content: testMessage }),
+          });
+          delivered = r.ok;
+          deliveryMessage = r.ok
+            ? 'Alerta enviada a Discord exitosamente.'
+            : `Discord rechazó el webhook (HTTP ${r.status}).`;
+        } else {
+          const chatId = current.alertChannel.telegramChatId;
+          if (!chatId) {
+            return res.status(400).json({
+              ok: false,
+              message: 'Falta el Chat ID de Telegram para enviar la alerta de prueba.',
+            });
+          }
+          const r = await fetch(`https://api.telegram.org/bot${decryptedTarget}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ chat_id: chatId, text: testMessage }),
+          });
+          delivered = r.ok;
+          deliveryMessage = r.ok
+            ? 'Alerta enviada a Telegram exitosamente.'
+            : `Telegram API respondió HTTP ${r.status}. Verifica token y Chat ID.`;
+        }
+      } catch (netErr: any) {
+        delivered = false;
+        deliveryMessage = `No se pudo contactar el webhook externo: ${netErr?.message || 'Error de red'}`;
+      }
+      current.alertChannel.lastTestAt = Date.now();
+      current.alertChannel.lastTestOk = delivered;
+      current.alertChannel.lastTestMessage = deliveryMessage;
+    }
+
+    const saved = saveBotProState(current);
+    return res.json({
+      ok: sendTest ? delivered : true,
+      delivered,
+      message: deliveryMessage,
+      alertChannel: sanitizeBotProStateForClient(saved).alertChannel,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, message: err?.message || 'Error configurando alertas.' });
+  }
+});
+
+// Payment Gateway Webhook for instant commercial license activation
+app.post('/api/bot-pro/license/webhook', (req, res) => {
+  try {
+    const {
+      tier = 'PRO',
+      paymentProvider = 'STRIPE_WEBHOOK',
+      eventType = 'checkout.session.completed',
+    } = req.body || {};
+
+    const validTier: 'STARTER' | 'PRO' | 'INSTITUTIONAL' =
+      tier === 'INSTITUTIONAL' ? 'INSTITUTIONAL' : tier === 'STARTER' ? 'STARTER' : 'PRO';
+    const current = loadBotProState();
+    current.license = {
+      ...current.license,
+      tier: validTier,
+      status: eventType === 'subscription.canceled' ? 'EXPIRED' : 'ACTIVE',
+      isolatedWorkerStatus: eventType === 'subscription.canceled' ? 'PAUSED' : 'RUNNING',
+      activatedAt: Date.now(),
+      paymentProvider: paymentProvider === 'CRYPTO_PAY' ? 'CRYPTO_PAY' : 'STRIPE_WEBHOOK',
+    };
+    const saved = saveBotProState(current);
+    res.json({
+      ok: true,
+      license: saved.license,
+      message: `Licencia ${validTier} activada automáticamente vía ${current.license.paymentProvider}.`,
+    });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, message: err?.message || 'Error procesando webhook de licencia.' });
+  }
 });
 
 // Health check endpoint

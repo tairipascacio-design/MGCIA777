@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useMarketStream } from './hooks/useMarketStream';
-import { Position, OrderSide, MarginMode, TradingSkill } from './types/trading';
+import { OrderSide, MarginMode, TradingSkill } from './types/trading';
 import { ProtocolId, Web3WalletState } from './types/protocols';
 import { TRADING_SKILLS_DATABASE } from './data/skillsDatabase';
 import { HeaderHUD } from './components/HeaderHUD';
@@ -15,10 +15,26 @@ import { AiCommsChat } from './components/AiCommsChat';
 import { MetaMaskVaultModal } from './components/MetaMaskVaultModal';
 import { BtcOracleTab } from './components/BtcOracleTab';
 import { SweepHunterTab } from './components/SweepHunterTab';
+import { UnifiedL1CommandBar } from './components/UnifiedL1CommandBar';
 import { BtcOracleEngine, BtcOracleData, OracleVerdictType } from './services/btcOracleEngine';
 import { SweepDetectorEngine } from './services/sweepDetector';
 import { connectMetaMask, DEFAULT_WALLET_STATE, getEthereumProvider } from './utils/web3Wallet';
 import { HyperliquidExchangeService } from './utils/hyperliquidExchange';
+import {
+  EMPTY_ONCHAIN_SNAPSHOT,
+  OnChainPositionsSnapshot,
+  OnChainPositionView,
+  mapHyperliquidToOnChainPositions,
+  resolveOnChainPositionsSnapshot,
+} from './utils/onChainPositions';
+import {
+  DEFAULT_PRO_RISK_LIMITS,
+  ProBotPosition,
+  ReconciliationReport,
+  evaluateCircuitBreakers,
+  evaluateExecutionQuality,
+  reconcileOrdersAndPositions,
+} from './services/proBotRiskEngine';
 import { tacticalAudio } from './utils/audio';
 import { TacticalNotificationService } from './utils/browserNotifications';
 import { useSweepHunterAutonomous } from './hooks/useSweepHunterAutonomous';
@@ -55,10 +71,10 @@ export default function App() {
     cloudTelemetry,
   } = useMarketStream('BTC-PERP');
 
-  // Main Workspace Tab: Chart vs BTC Oracle vs Sweeps/SFP Hunter
+  // Main Workspace Tab: Chart vs BTC Oracle vs Sweeps/SFP Hunter (unified L1 system, zero duplicate Bot Pro tab)
   const [mainWorkspaceTab, setMainWorkspaceTab] = useState<'CHART' | 'ORACLE' | 'SWEEPS'>('CHART');
 
-  // Protocol Engine Selection (Hyperliquid, GMX v2 Arbitrum, dYdX)
+  // Protocol Engine Selection (Hyperliquid L1 Mainnet)
   const [selectedProtocol, setSelectedProtocol] = useState<ProtocolId>('HYPERLIQUID');
 
   // Web3 Wallet / MetaMask State
@@ -80,15 +96,26 @@ export default function App() {
     return DEFAULT_WALLET_STATE;
   });
 
-  const [positions, setPositions] = useState<Position[]>([]);
+  // 100% On-Chain Single Source of Truth Snapshot (Hyperliquid clearinghouseState ONLY — zero local positions)
+  const [onChainSnapshot, setOnChainSnapshot] = useState<OnChainPositionsSnapshot>(EMPTY_ONCHAIN_SNAPSHOT);
   const [closedCount, setClosedCount] = useState<number>(0);
   const [totalRealizedPnl, setTotalRealizedPnl] = useState<number>(0);
 
-  // Dismissible inline notification banner (zero window.alert)
+  // Circuit Breaker Equity Anchors (real L1 equity only) & 45s OMS Reconciliation Report
+  const [dailyStartEquityUsd, setDailyStartEquityUsd] = useState<number>(0);
+  const [highWaterMarkUsd, setHighWaterMarkUsd] = useState<number>(0);
+  const [omsReport, setOmsReport] = useState<ReconciliationReport | null>(null);
+  const [lastOmsSyncAt, setLastOmsSyncAt] = useState<number | null>(null);
+
+  // Dismissible inline + floating red toast alert (zero window.alert)
   const [terminalNotice, setTerminalNotice] = useState<{
     type: 'error' | 'success';
     message: string;
   } | null>(null);
+
+  const pushTerminalAlert = useCallback((type: 'error' | 'success', message: string) => {
+    setTerminalNotice({ type, message });
+  }, []);
 
   // Trading Skills state
   const [skills, setSkills] = useState<TradingSkill[]>(TRADING_SKILLS_DATABASE);
@@ -109,14 +136,93 @@ export default function App() {
   const isOnline = useOnlineStatus();
 
   const memoryLoadedRef = useRef<boolean>(false);
-  const positionsRef = useRef<Position[]>(positions);
-  positionsRef.current = positions;
   const assetsRef = useRef(assets);
   assetsRef.current = assets;
   const isLivePriceSyncedRef = useRef(isLivePriceSynced);
   isLivePriceSyncedRef.current = isLivePriceSynced;
   const recordTradeRef = useRef<((trade: SweepHunterTradeLog) => Promise<void>) | null>(null);
-  const tradeLogsRef = useRef<SweepHunterTradeLog[]>([]);
+
+  // Live-marked On-Chain Positions derived exclusively from Hyperliquid clearinghouseState snapshot
+  const onChainPositions: OnChainPositionView[] = useMemo(() => {
+    return mapHyperliquidToOnChainPositions(
+      onChainSnapshot.rawAssetPositions,
+      onChainSnapshot.openOrders,
+      assets
+    );
+  }, [onChainSnapshot.rawAssetPositions, onChainSnapshot.openOrders, assets]);
+
+  const onChainPositionsRef = useRef<OnChainPositionView[]>(onChainPositions);
+  onChainPositionsRef.current = onChainPositions;
+
+  const isWalletReconnecting =
+    Boolean(walletState.address) && (onChainSnapshot.isReconnecting || !isOnline || isDataStale);
+
+  const liveEquityUsd = useMemo(() => {
+    const eq = Number(walletState.hyperliquidState?.accountValue ?? 0);
+    if (Number.isFinite(eq) && eq > 0) return eq;
+    const w = Number(walletState.hyperliquidState?.withdrawable ?? 0);
+    return Number.isFinite(w) && w > 0 ? w : 0;
+  }, [walletState.hyperliquidState?.accountValue, walletState.hyperliquidState?.withdrawable]);
+
+  useEffect(() => {
+    if (liveEquityUsd <= 0) return;
+    setDailyStartEquityUsd((prev) => (prev > 0 ? prev : liveEquityUsd));
+    setHighWaterMarkUsd((prev) => Math.max(prev, liveEquityUsd));
+  }, [liveEquityUsd]);
+
+  const proBotOpenPositions: ProBotPosition[] = useMemo(
+    () =>
+      onChainPositions.map((p) => ({
+        id: p.id,
+        clientOrderId: p.id,
+        symbol: p.symbol,
+        side: p.side,
+        strategy: 'BREAKOUT_MOMENTUM',
+        mode: 'LIVE',
+        entryPrice: p.entryPrice,
+        markPrice: p.markPrice,
+        quantity: p.absSzi,
+        notionalUsd: p.notionalUsd,
+        marginUsd: p.margin,
+        leverage: p.leverage,
+        stopLoss: p.stopLoss ?? 0,
+        takeProfit: p.takeProfit ?? 0,
+        initialStopLoss: p.stopLoss ?? 0,
+        reduceOnlyProtected: p.hasOnChainSl,
+        breakEvenMoved: Boolean(p.breakEvenActivated),
+        partialClosed50: false,
+        feesPaidUsd: 0,
+        fundingPaidUsd: 0,
+        unrealizedPnlUsd: p.pnl,
+        openedAt: p.openedAt,
+      })),
+    [onChainPositions]
+  );
+
+  const circuitBreaker = useMemo(
+    () =>
+      evaluateCircuitBreakers({
+        currentEquityUsd: liveEquityUsd,
+        dailyStartEquityUsd,
+        highWaterMarkUsd,
+        openPositions: proBotOpenPositions,
+        limits: DEFAULT_PRO_RISK_LIMITS,
+      }),
+    [liveEquityUsd, dailyStartEquityUsd, highWaterMarkUsd, proBotOpenPositions]
+  );
+
+  const executionQuality = useMemo(
+    () =>
+      evaluateExecutionQuality({
+        symbol: activeAsset.symbol,
+        bestBid: bids[0]?.price || activeAsset.currentPrice,
+        bestAsk: asks[asks.length - 1]?.price || activeAsset.currentPrice,
+        volume24hUsd: activeAsset.volume24h || 20_000_000,
+        maxSpreadPct: DEFAULT_PRO_RISK_LIMITS.maxSpreadPct,
+        minVolume24hUsd: DEFAULT_PRO_RISK_LIMITS.minVolume24hUsd,
+      }),
+    [activeAsset.symbol, activeAsset.currentPrice, activeAsset.volume24h, bids, asks]
+  );
 
   // UI Settings & Full-App Voice Narrator
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
@@ -193,6 +299,7 @@ export default function App() {
         setWalletState({
           ...DEFAULT_WALLET_STATE,
         });
+        setOnChainSnapshot((prev) => resolveOnChainPositionsSnapshot(prev, { type: 'DISCONNECT' }));
         return false;
       }
       try {
@@ -217,6 +324,20 @@ export default function App() {
         const registeredAgents: any[] = Array.isArray(data?.hyperliquid?.registeredAgents)
           ? data.hyperliquid.registeredAgents
           : [];
+
+        setOnChainSnapshot((prev) =>
+          resolveOnChainPositionsSnapshot(prev, {
+            type: 'SYNC_SUCCESS',
+            walletAddress: data.address,
+            rawAssetPositions: Array.isArray(data?.hyperliquid?.positions)
+              ? data.hyperliquid.positions
+              : [],
+            openOrders: Array.isArray(data?.hyperliquid?.openOrders)
+              ? data.hyperliquid.openOrders
+              : [],
+            liveAssets: assetsRef.current,
+          })
+        );
 
         setWalletState((prev) => {
           const updatedAgent = prev.agentWallet
@@ -257,10 +378,18 @@ export default function App() {
         }
         return true;
       } catch (e: any) {
+        // Fail-Closed freeze: preserve last confirmed real positions and flag Reconectando...
+        setOnChainSnapshot((prev) =>
+          resolveOnChainPositionsSnapshot(prev, {
+            type: 'SYNC_ERROR',
+            walletAddress: address,
+            errorMessage: e?.message || 'Pérdida temporal de enlace con Hyperliquid L1',
+          })
+        );
         if (!silent) {
           setTerminalNotice({
             type: 'error',
-            message: `Error al importar billetera: ${e?.message || e}`,
+            message: `Error al sincronizar billetera L1: ${e?.message || e}`,
           });
         }
         return false;
@@ -336,6 +465,7 @@ export default function App() {
   const handleDisconnectWallet = () => {
     localStorage.removeItem('ares_imported_address');
     setWalletState(DEFAULT_WALLET_STATE);
+    setOnChainSnapshot((prev) => resolveOnChainPositionsSnapshot(prev, { type: 'DISCONNECT' }));
     tacticalAudio.playToggle(false);
     tacticalAudio.speakTacticalVoice('Billetera desconectada del terminal.');
   };
@@ -383,142 +513,84 @@ export default function App() {
     );
   };
 
-  // Record confirmed real execution into tactical HUD & learning log
-  const handleExecuteOrder = useCallback((order: {
-    id?: string;
-    symbol: string;
-    side: OrderSide;
-    margin: number;
-    leverage: number;
-    marginMode: MarginMode;
-    takeProfit?: number;
-    stopLoss?: number;
-    initialStopLoss?: number;
-    protocol: ProtocolId;
-    source?: 'AUTONOMOUS_AI' | 'MANUAL_OPERATOR';
-    txHash?: string;
-    cloid?: string;
-    entryPriceOverride?: number;
-  }) => {
-    if (isDataStale || (!oracleData.gate.allowLong && !oracleData.gate.allowShort)) {
-      tacticalAudio.playKlaxon();
-      setTerminalNotice({
-        type: 'error',
-        message: `ORDEN BLOQUEADA: ${oracleData.gate.reason || 'DATA_STALE: conexión L1 degradada'}`,
-      });
-      return;
-    }
+  // Record confirmed REAL on-chain execution into learning log & immediately resync clearinghouseState (ZERO local positions)
+  const handleExecuteOrder = useCallback(
+    (order: {
+      id?: string;
+      symbol: string;
+      side: OrderSide;
+      margin: number;
+      leverage: number;
+      marginMode: MarginMode;
+      takeProfit?: number;
+      stopLoss?: number;
+      initialStopLoss?: number;
+      protocol: ProtocolId;
+      source?: 'AUTONOMOUS_AI' | 'MANUAL_OPERATOR';
+      txHash?: string;
+      cloid?: string;
+      entryPriceOverride?: number;
+    }) => {
+      const clampedLeverage = Math.min(ARES_RISK_CONFIG.maxLeverage, Math.max(1, order.leverage));
+      const orderId = order.id || order.txHash || `hl_${Date.now().toString(36)}`;
+      const targetAsset = assetsRef.current.find((a) => a.symbol === order.symbol) || activeAsset;
+      const execPrice = order.entryPriceOverride || targetAsset.currentPrice;
+      const defaultProtectiveSl =
+        order.stopLoss && order.stopLoss > 0
+          ? order.stopLoss
+          : Number((order.side === 'LONG' ? execPrice * 0.985 : execPrice * 1.015).toFixed(2));
 
-    if ((order.side === 'LONG' && !oracleData.gate.allowLong) || (order.side === 'SHORT' && !oracleData.gate.allowShort)) {
-      tacticalAudio.playKlaxon();
-      setTerminalNotice({
-        type: 'error',
-        message: `ORDEN ${order.side} PAUSADA POR ORÁCULO: ${oracleData.gate.reason}`,
-      });
-      return;
-    }
-
-    if (!isLivePriceSyncedRef.current) {
       if (order.source !== 'AUTONOMOUS_AI') {
-        tacticalAudio.playKlaxon();
-        setTerminalNotice({
-          type: 'error',
-          message: 'Sincronizando feeds en vivo de Hyperliquid L1... intenta en 1 segundo.',
+        tacticalAudio.speakTacticalVoice(
+          `Orden ${order.side} enviada a Hyperliquid en ${order.symbol.replace('-PERP', '')} a ${execPrice.toFixed(2)} dólares.`
+        );
+      }
+
+      // Immediately refresh clearinghouseState & openOrders from Hyperliquid L1 (single source of truth)
+      if (walletState.address) {
+        const addr = walletState.address;
+        handleImportWallet(addr, true);
+        setTimeout(() => {
+          handleImportWallet(addr, true);
+        }, 1200);
+      }
+
+      if (order.source !== 'AUTONOMOUS_AI' && recordTradeRef.current) {
+        const sweepSig = SweepDetectorEngine.detectLiquiditySweep(candles, 20, order.symbol);
+        const fbSig = SweepDetectorEngine.detectFalseBreakout(candles, cvdDelta);
+        recordTradeRef.current({
+          id: orderId,
+          timestamp: Date.now(),
+          symbol: order.symbol,
+          side: order.side,
+          entryPrice: execPrice,
+          margin: order.margin,
+          leverage: clampedLeverage,
+          takeProfit:
+            order.takeProfit ||
+            Number((execPrice * (order.side === 'LONG' ? 1.035 : 0.965)).toFixed(2)),
+          stopLoss: defaultProtectiveSl,
+          status: 'OPEN',
+          strategyUsed: 'Ejecución Real Operador On-Chain',
+          reason: `Orden real en ${order.protocol} (${clampedLeverage}x ${order.marginMode} · ${order.txHash || orderId}) · TP/SL On-Chain`,
+          protocol: order.protocol,
+          txHash: order.txHash || orderId,
+          cloid: order.cloid,
+          isBotSession: false,
+          source: 'MANUAL_OPERATOR',
+          sweepType: sweepSig.type !== 'NONE' ? sweepSig.type : 'MANUAL_OPERATOR',
+          wickRatio: sweepSig.wickRatio,
+          volumeMultiplier: sweepSig.volumeMultiplier,
+          falseBreakoutStatus: fbSig.status,
+          rsi15m: oracleData.rsi15m.value,
+          atr1h: oracleData.atr1h.value,
+          orderbookImbalance,
+          cvdDelta,
         });
       }
-      return;
-    }
-
-    const clampedLeverage = Math.min(ARES_RISK_CONFIG.maxLeverage, Math.max(1, order.leverage));
-    const orderId = order.id || order.txHash || `hl_${Date.now().toString(36)}`;
-    const targetAsset = assetsRef.current.find((a) => a.symbol === order.symbol) || activeAsset;
-    const execPrice = order.entryPriceOverride || targetAsset.currentPrice;
-    const estLiqPrice =
-      order.side === 'LONG'
-        ? Math.max(0, execPrice * (1 - (1 / clampedLeverage) * 0.9))
-        : execPrice * (1 + (1 / clampedLeverage) * 0.9);
-
-    // Every newly opened position gets protective SL + Escudo Verde Plus (+1.0R -> +0.15% BE)
-    const defaultProtectiveSl =
-      order.stopLoss && order.stopLoss > 0
-        ? order.stopLoss
-        : Number((order.side === 'LONG' ? execPrice * 0.985 : execPrice * 1.015).toFixed(2));
-    const greenBreakEvenPrice = Number(
-      (order.side === 'LONG'
-        ? execPrice * (1 + ARES_RISK_CONFIG.feeBufferPct)
-        : execPrice * (1 - ARES_RISK_CONFIG.feeBufferPct)
-      ).toFixed(2)
-    );
-
-    const newPosition: Position = {
-      id: orderId,
-      symbol: order.symbol,
-      side: order.side,
-      entryPrice: execPrice,
-      markPrice: targetAsset.currentPrice,
-      size: (order.margin * clampedLeverage) / (execPrice || 1),
-      margin: order.margin,
-      leverage: clampedLeverage,
-      liquidationPrice: Number(estLiqPrice.toFixed(2)),
-      takeProfit: order.takeProfit,
-      stopLoss: defaultProtectiveSl,
-      initialStopLoss: order.initialStopLoss || defaultProtectiveSl,
-      marginMode: order.marginMode,
-      protocol: order.protocol,
-      pnl: 0,
-      roe: 0,
-      openedAt: Date.now(),
-      autoBreakEvenEnabled: true,
-      breakEvenActivated: false,
-      breakEvenPrice: greenBreakEvenPrice,
-      partialTaken: false,
-    };
-
-    setPositions((prev) => [newPosition, ...prev]);
-
-    if (order.source !== 'AUTONOMOUS_AI') {
-      tacticalAudio.speakTacticalVoice(
-        `Orden ${order.side} ejecutada en ${order.symbol.replace('-PERP', '')} a ${execPrice.toFixed(2)} dólares.`
-      );
-    }
-
-    // Sync real account clearinghouse after real fill
-    if (walletState.address) {
-      handleImportWallet(walletState.address, true);
-    }
-
-    if (order.source !== 'AUTONOMOUS_AI' && recordTradeRef.current) {
-      const sweepSig = SweepDetectorEngine.detectLiquiditySweep(candles, 20, order.symbol);
-      const fbSig = SweepDetectorEngine.detectFalseBreakout(candles, cvdDelta);
-      recordTradeRef.current({
-        id: orderId,
-        timestamp: newPosition.openedAt,
-        symbol: order.symbol,
-        side: order.side,
-        entryPrice: execPrice,
-        margin: order.margin,
-        leverage: clampedLeverage,
-        takeProfit: order.takeProfit || Number((execPrice * (order.side === 'LONG' ? 1.035 : 0.965)).toFixed(2)),
-        stopLoss: defaultProtectiveSl,
-        status: 'OPEN',
-        strategyUsed: 'Ejecución Real Operador On-Chain',
-        reason: `Orden real en ${order.protocol} (${clampedLeverage}x ${order.marginMode} · ${order.txHash || orderId}) · Escudo Verde Plus (+1.0R BE)`,
-        protocol: order.protocol,
-        txHash: order.txHash || orderId,
-        cloid: order.cloid,
-        isBotSession: false,
-        source: 'MANUAL_OPERATOR',
-        sweepType: sweepSig.type !== 'NONE' ? sweepSig.type : 'MANUAL_OPERATOR',
-        wickRatio: sweepSig.wickRatio,
-        volumeMultiplier: sweepSig.volumeMultiplier,
-        falseBreakoutStatus: fbSig.status,
-        rsi15m: oracleData.rsi15m.value,
-        atr1h: oracleData.atr1h.value,
-        orderbookImbalance,
-        cvdDelta,
-      });
-    }
-  }, [activeAsset, candles, cvdDelta, handleImportWallet, isDataStale, oracleData, orderbookImbalance, walletState.address]);
+    },
+    [activeAsset, candles, cvdDelta, handleImportWallet, oracleData, orderbookImbalance, walletState.address]
+  );
 
   // Direct on-chain reduceOnly close for Hyperliquid positions
   const handleCloseHyperliquidPosition = useCallback(async (coin: string, szi: number, markPrice: number) => {
@@ -668,216 +740,74 @@ export default function App() {
     [handleImportWallet, walletState.address, walletState.agentWallet?.privateKey, walletState.hyperliquidState?.openOrders]
   );
 
-  // Close tracked position (100% real on-chain reduceOnly execution for Hyperliquid, no phantom closes)
-  const handleClosePosition = useCallback((id: string, partial = false) => {
-    const target = positionsRef.current.find((p) => p.id === id);
-    if (!target) return;
-
-    const finalizeCloseLocally = () => {
-      if (partial) {
-        setTotalRealizedPnl((p) => p + target.pnl * 0.5);
-        setPositions((prev) =>
-          prev.map((p) =>
-            p.id === id
-              ? {
-                  ...p,
-                  margin: p.margin * 0.5,
-                  size: p.size * 0.5,
-                  pnl: p.pnl * 0.5,
-                  partialTaken: true,
-                }
-              : p
-          )
-        );
-      } else {
-        setTotalRealizedPnl((p) => p + target.pnl);
-        setClosedCount((c) => c + 1);
-        setPositions((prev) => prev.filter((p) => p.id !== id));
-
-        if (recordTradeRef.current) {
-          const existing = tradeLogsRef.current.find((t) => t.id === target.id);
-          if (!existing || existing.status === 'OPEN') {
-            recordTradeRef.current({
-              id: target.id,
-              timestamp: existing?.timestamp || target.openedAt,
-              closedAt: Date.now(),
-              symbol: target.symbol,
-              side: target.side,
-              entryPrice: target.entryPrice,
-              exitPrice: target.markPrice,
-              margin: target.margin,
-              leverage: target.leverage,
-              takeProfit: target.takeProfit || existing?.takeProfit || 0,
-              stopLoss: target.stopLoss || existing?.stopLoss || 0,
-              status: 'CLOSED_MANUAL',
-              pnl: Number(target.pnl.toFixed(2)),
-              roe: Number(target.roe.toFixed(2)),
-              strategyUsed: existing?.strategyUsed || 'Cierre Táctico Real',
-              reason: existing?.reason || 'Posición cerrada on-chain por el operador.',
-              protocol: (target.protocol || selectedProtocol) as ProtocolId,
-              txHash: existing?.txHash || target.id,
-              cloid: existing?.cloid,
-              oid: existing?.oid,
-              isBotSession: existing?.isBotSession,
-              source: existing?.source || 'MANUAL_OPERATOR',
-              sweepType: existing?.sweepType || 'MANUAL_OPERATOR',
-              wickRatio: existing?.wickRatio,
-              volumeMultiplier: existing?.volumeMultiplier,
-              falseBreakoutStatus: existing?.falseBreakoutStatus,
-              rsi15m: existing?.rsi15m,
-              atr1h: existing?.atr1h,
-              orderbookImbalance: existing?.orderbookImbalance,
-              cvdDelta: existing?.cvdDelta,
-            });
-          }
-        }
-      }
-    };
-
-    const agentPk = walletState.agentWallet?.privateKey;
-    if (target.protocol === 'HYPERLIQUID') {
+  // Direct on-chain 50% partial close for Hyperliquid positions
+  const handlePartialCloseHyperliquidPosition = useCallback(
+    async (coin: string, szi: number, markPrice: number) => {
+      const agentPk = walletState.agentWallet?.privateKey;
       if (!agentPk) {
         setShowVaultModal(true);
-        setTerminalNotice({
-          type: 'error',
-          message: 'Autoriza o importa tu Agent Wallet L1 en BÓVEDA WEB3 para cerrar esta posición en Hyperliquid.',
-        });
-        return;
+        const msg =
+          'Autoriza tu Agent Wallet L1 en la barra superior antes de cerrar 50% on-chain.';
+        setTerminalNotice({ type: 'error', message: msg });
+        throw new Error(msg);
       }
 
-      const closeSide: OrderSide = target.side === 'LONG' ? 'SHORT' : 'LONG';
-      const qtyToClose = partial ? target.size * 0.5 : target.size;
-      HyperliquidExchangeService.placeOrder({
-        symbol: target.symbol,
+      const closeSide: OrderSide = szi > 0 ? 'SHORT' : 'LONG';
+      const result = await HyperliquidExchangeService.placeOrder({
+        symbol: `${coin}-PERP`,
         side: closeSide,
         marginUsdc: 0,
         leverage: 1,
-        marginMode: target.marginMode,
-        price: target.markPrice,
+        marginMode: ARES_RISK_CONFIG.marginMode,
+        price: markPrice,
         reduceOnly: true,
-        exactCoinSize: qtyToClose,
+        exactCoinSize: Math.abs(szi) * 0.5,
         agentPrivateKey: agentPk,
         userAddress: walletState.address || undefined,
-      })
-        .then((res) => {
-          finalizeCloseLocally();
-          if (res.alreadyClosedOnChain) {
-            tacticalAudio.playClick();
-            setTerminalNotice({ type: 'success', message: res.protocolResponse });
-            if (walletState.address) handleImportWallet(walletState.address, true);
-            return;
-          }
-          const closedPnl = partial ? target.pnl * 0.5 : target.pnl;
-          if (target.pnl > 0) {
-            tacticalAudio.playCashRegister();
-            tacticalAudio.speakTacticalVoice(
-              `¡Cachín! ${partial ? 'Toma parcial' : 'Trade positivo'} en ${target.symbol.replace('-PERP', '')} con ganancia de ${closedPnl.toFixed(2)} dólares.`,
-              { priority: 'high' }
-            );
-            TacticalNotificationService.notify(
-              `💰 ¡CACHÍN! +$${closedPnl.toFixed(2)} (${target.symbol})`,
-              `${partial ? 'Toma parcial 50%' : 'Cierre en positivo'} ejecutado.`
-            );
-          } else {
-            tacticalAudio.playKlaxon();
-            tacticalAudio.speakTacticalVoice(
-              `Posición ${target.symbol.replace('-PERP', '')} cerrada.`
-            );
-          }
-          setTerminalNotice({ type: 'success', message: res.protocolResponse });
-          if (walletState.address) handleImportWallet(walletState.address, true);
-        })
-        .catch((err) => {
-          tacticalAudio.playKlaxon();
-          setTerminalNotice({
-            type: 'error',
-            message: `Error cerrando on-chain en Hyperliquid: ${err?.message || err}`,
-          });
-        });
-      return;
-    }
+      });
 
-    const closedPnl = partial ? target.pnl * 0.5 : target.pnl;
-    if (target.pnl > 0) {
       tacticalAudio.playCashRegister();
-      tacticalAudio.speakTacticalVoice(
-        `¡Cachín! Trade positivo en ${target.symbol.replace('-PERP', '')} con ganancia de ${closedPnl.toFixed(2)} dólares.`,
-        { priority: 'high' }
-      );
-    } else {
-      tacticalAudio.playKlaxon();
-      tacticalAudio.speakTacticalVoice(
-        `Posición ${target.symbol.replace('-PERP', '')} cerrada.`
-      );
-    }
-    finalizeCloseLocally();
-  }, [handleImportWallet, selectedProtocol, walletState.address, walletState.agentWallet?.privateKey]);
-
-  // Set Break Even (covers entry + fees on-chain & locally)
-  const handleSetBreakEven = useCallback((id: string) => {
-    tacticalAudio.playClick();
-    const target = positionsRef.current.find((p) => p.id === id);
-    if (!target) return;
-    const feeCoveredBePrice = Number(
-      (target.side === 'LONG'
-        ? target.entryPrice * (1 + ARES_RISK_CONFIG.feeBufferPct)
-        : target.entryPrice * (1 - ARES_RISK_CONFIG.feeBufferPct)
-      ).toFixed(2)
-    );
-    setPositions((prev) =>
-      prev.map((p) =>
-        p.id === id
-          ? {
-              ...p,
-              stopLoss: feeCoveredBePrice,
-              autoBreakEvenEnabled: true,
-              breakEvenActivated: true,
-              breakEvenPrice: feeCoveredBePrice,
-            }
-          : p
-      )
-    );
-    if (target.protocol === 'HYPERLIQUID' && walletState.agentWallet?.privateKey) {
-      const signedSz = target.side === 'LONG' ? target.size : -target.size;
-      handleActivateBreakEvenOnChain(target.symbol.replace('-PERP', ''), signedSz, target.entryPrice, true).catch(() => {});
-    }
-  }, [handleActivateBreakEvenOnChain, walletState.agentWallet?.privateKey]);
-
-  // Update Stop Loss dynamically (used by Escudo Verde Plus Auto Break-Even)
-  const handleUpdateStopLoss = useCallback((id: string, newStopLoss: number) => {
-    const target = positionsRef.current.find((p) => p.id === id);
-    setPositions((prev) =>
-      prev.map((p) => {
-        if (p.id !== id) return p;
-        const isAtOrBetterThanBe =
-          p.side === 'LONG' ? newStopLoss >= p.entryPrice : newStopLoss <= p.entryPrice;
-        return {
-          ...p,
-          stopLoss: newStopLoss,
-          autoBreakEvenEnabled: true,
-          breakEvenActivated: p.breakEvenActivated || isAtOrBetterThanBe,
-          breakEvenPrice: isAtOrBetterThanBe ? newStopLoss : p.breakEvenPrice,
-        };
-      })
-    );
-    if (target && target.protocol === 'HYPERLIQUID' && walletState.agentWallet?.privateKey) {
-      const isAtOrBetterThanBe =
-        target.side === 'LONG' ? newStopLoss >= target.entryPrice : newStopLoss <= target.entryPrice;
-      if (isAtOrBetterThanBe) {
-        const coin = target.symbol.replace('-PERP', '');
-        HyperliquidExchangeService.placeStopLossTrigger({
-          coin,
-          positionSide: target.side,
-          coinSize: target.size,
-          stopPrice: newStopLoss,
-          agentPrivateKey: walletState.agentWallet.privateKey,
-          userAddress: walletState.address || undefined,
-        }).catch(() => {});
+      setTerminalNotice({
+        type: 'success',
+        message: `Parcial 50% ejecutada on-chain (${coin}): ${result.protocolResponse}`,
+      });
+      if (walletState.address) {
+        await handleImportWallet(walletState.address, true);
       }
-    }
-  }, [walletState.address, walletState.agentWallet?.privateKey]);
+    },
+    [handleImportWallet, walletState.address, walletState.agentWallet?.privateKey]
+  );
 
-  // Autonomous Sweep Hunter Trading Engine
+  // OMS 45s Automatic Reconciliation against real Hyperliquid clearinghouseState + openOrders
+  const handleReconcileOms = useCallback(() => {
+    const rawOrders = onChainSnapshot.openOrders || [];
+    const exchangeOrders = rawOrders.map((ord: any) => {
+      const coin = String(ord?.coin || '').replace(/-PERP$/i, '').toUpperCase();
+      const explicit = String(ord?.tpsl || ord?.orderType || '').toLowerCase();
+      const type: 'SL' | 'TP' | 'LIMIT' = ord?.reduceOnly
+        ? explicit.includes('tp') || explicit.includes('take profit')
+          ? 'TP'
+          : 'SL'
+        : 'LIMIT';
+      return {
+        oid: String(ord?.oid || ''),
+        symbol: `${coin}-PERP`,
+        reduceOnly: Boolean(ord?.reduceOnly),
+        type,
+      };
+    });
+    const report = reconcileOrdersAndPositions(proBotOpenPositions, exchangeOrders, Date.now());
+    setOmsReport(report);
+    setLastOmsSyncAt(report.checkedAt);
+  }, [onChainSnapshot.openOrders, proBotOpenPositions]);
+
+  useEffect(() => {
+    handleReconcileOms();
+    const omsTimer = setInterval(handleReconcileOms, 45000);
+    return () => clearInterval(omsTimer);
+  }, [handleReconcileOms]);
+
+  // Autonomous Sweep Hunter Trading Engine (CEREBRO ÚNICO ARES-X -> Circuit Breakers L1 -> Motor L1)
   const {
     isAiAutonomyEnabled,
     toggleAiAutonomy,
@@ -911,11 +841,21 @@ export default function App() {
     orderbookImbalance,
     selectedProtocol,
     walletState,
-    positions,
+    positions: onChainPositions,
+    circuitBreakerGate: {
+      allowed: circuitBreaker.allowed,
+      reasons: circuitBreaker.reasons,
+    },
     onExecuteOrder: handleExecuteOrder,
-    onClosePosition: handleClosePosition,
-    onSetBreakEven: handleSetBreakEven,
-    onUpdateStopLoss: handleUpdateStopLoss,
+    onOrderError: (exactError) => {
+      tacticalAudio.playKlaxon();
+      setTerminalNotice({ type: 'error', message: exactError });
+    },
+    onSyncWallet: async () => {
+      if (walletState.address) {
+        await handleImportWallet(walletState.address, true);
+      }
+    },
     btcCandles15m: effectiveBtc15m,
     btcPrice: btcAsset.currentPrice,
     cloudTelemetry,
@@ -927,11 +867,7 @@ export default function App() {
     recordTradeRef.current = recordTradeEvent;
   }, [recordTradeEvent]);
 
-  useEffect(() => {
-    tradeLogsRef.current = tradeLogs;
-  }, [tradeLogs]);
-
-  // Hydrate persisted positions, protocol, realized PnL, and wallet on boot
+  // Hydrate protocol, realized stats, and saved wallet on boot (NEVER rehydrate local openPositions)
   useEffect(() => {
     let active = true;
     fetch('/api/memory/state')
@@ -947,9 +883,6 @@ export default function App() {
         if (typeof mem.totalRealizedPnl === 'number') {
           setTotalRealizedPnl(mem.totalRealizedPnl);
         }
-        if (Array.isArray(mem.openPositions) && mem.openPositions.length > 0) {
-          setPositions(mem.openPositions);
-        }
         const savedLocal = localStorage.getItem('ares_imported_address');
         if (!savedLocal && mem.walletAddress && mem.walletAddress.startsWith('0x')) {
           handleImportWallet(mem.walletAddress, true);
@@ -964,7 +897,7 @@ export default function App() {
     };
   }, [handleImportWallet]);
 
-  // Persist operational state changes to server memory
+  // Persist operational metadata (openPositions forced to [] — 100% On-Chain Single Source of Truth)
   useEffect(() => {
     if (!memoryLoadedRef.current) return;
     const timer = setTimeout(() => {
@@ -977,7 +910,7 @@ export default function App() {
           usdcCombatBalance: walletState.usdcBalance,
           closedCount,
           totalRealizedPnl,
-          openPositions: positions,
+          openPositions: [],
           isAiAutonomyEnabled,
         }),
       }).catch(() => {});
@@ -989,7 +922,6 @@ export default function App() {
     selectedProtocol,
     closedCount,
     totalRealizedPnl,
-    positions,
     isAiAutonomyEnabled,
   ]);
 
@@ -999,44 +931,11 @@ export default function App() {
     setTotalRealizedPnl(0);
   }, [resetLearnedMemory]);
 
-  // Continuous Real-Time Positions Mark Price, PnL & ROE Updater
-  useEffect(() => {
-    const syncPositionsWithLiveFeed = () => {
-      const currentAssets = assetsRef.current;
-      setPositions((prevPositions) => {
-        if (!prevPositions.length) return prevPositions;
-        let hasDelta = false;
-        const nextPositions = prevPositions.map((pos) => {
-          const asset = currentAssets.find((a) => a.symbol === pos.symbol);
-          const currentMark = asset ? asset.currentPrice : pos.markPrice;
-          const priceDiff =
-            pos.side === 'LONG' ? currentMark - pos.entryPrice : pos.entryPrice - currentMark;
-          const pnl = Number((priceDiff * pos.size).toFixed(2));
-          const roe = pos.margin > 0 ? Number(((pnl / pos.margin) * 100).toFixed(2)) : 0;
-
-          if (currentMark !== pos.markPrice || pnl !== pos.pnl) {
-            hasDelta = true;
-          }
-          return {
-            ...pos,
-            markPrice: currentMark,
-            pnl,
-            roe,
-          };
-        });
-        return hasDelta ? nextPositions : prevPositions;
-      });
-    };
-
-    syncPositionsWithLiveFeed();
-    const posTicker = setInterval(syncPositionsWithLiveFeed, 600);
-    return () => clearInterval(posTicker);
-  }, [assets]);
-
-  const hasDanger = positions.some(
+  const hasDanger = onChainPositions.some(
     (p) =>
-      (p.side === 'LONG' && p.markPrice <= p.liquidationPrice * 1.05) ||
-      (p.side === 'SHORT' && p.markPrice >= p.liquidationPrice * 0.95)
+      p.liquidationPrice > 0 &&
+      ((p.side === 'LONG' && p.markPrice <= p.liquidationPrice * 1.05) ||
+        (p.side === 'SHORT' && p.markPrice >= p.liquidationPrice * 0.95))
   );
   const defconLevel =
     isDataStale || (!oracleData.gate.allowLong && !oracleData.gate.allowShort)
@@ -1088,6 +987,65 @@ export default function App() {
     setMainWorkspaceTab(tab);
   }, []);
 
+  // Emergency Kill Switch: 100% On-Chain Hyperliquid L1 (Fail-Closed if Agent L1 not authorized)
+  const handleKillSwitchLive = useCallback(async (): Promise<number> => {
+    const agentPk = walletState.agentWallet?.privateKey;
+    const hlOrders = onChainSnapshot.openOrders || [];
+    const currentOnChain = [...onChainPositionsRef.current];
+
+    if (!agentPk) {
+      setShowVaultModal(true);
+      setTerminalNotice({
+        type: 'error',
+        message:
+          'FAIL-CLOSED: Conecta tu Wallet y autoriza tu Agent L1 en la barra superior para ejecutar el Kill Switch on-chain.',
+      });
+      return 0;
+    }
+
+    let closedCountTotal = 0;
+    let canceledCount = 0;
+    const errors: string[] = [];
+
+    for (const ord of hlOrders) {
+      try {
+        await handleCancelHyperliquidOrder(String(ord.coin || 'BTC'), Number(ord.oid));
+        canceledCount += 1;
+      } catch (e: any) {
+        errors.push(`OID ${ord.oid}: ${e?.message || e}`);
+      }
+    }
+
+    for (const pos of currentOnChain) {
+      try {
+        await handleCloseHyperliquidPosition(pos.coin, pos.szi, pos.markPrice);
+        closedCountTotal += 1;
+      } catch (e: any) {
+        errors.push(`${pos.coin}: ${e?.message || e}`);
+      }
+    }
+
+    if (walletState.address) {
+      await handleImportWallet(walletState.address, true);
+    }
+
+    setTerminalNotice({
+      type: errors.length > 0 ? 'error' : 'success',
+      message:
+        errors.length > 0
+          ? `KILL SWITCH L1 PARCIAL (${closedCountTotal} cerradas, ${canceledCount} canceladas). Errores: ${errors.join(' | ')}`
+          : `KILL SWITCH L1 EJECUTADO ON-CHAIN: ${closedCountTotal} posición(es) cerrada(s) y ${canceledCount} orden(es) cancelada(s).`,
+    });
+    return closedCountTotal;
+  }, [
+    handleCancelHyperliquidOrder,
+    handleCloseHyperliquidPosition,
+    handleImportWallet,
+    onChainSnapshot.openOrders,
+    walletState.address,
+    walletState.agentWallet?.privateKey,
+  ]);
+
   // Background Keep-Alive (Worker Heartbeat + Silent Audio + MediaSession + WakeLock + Foreground Resync)
   const keepAlive = useBackgroundKeepAlive({
     onBackgroundTick: () => {
@@ -1121,7 +1079,7 @@ export default function App() {
     activeAsset,
     assets,
     oracleData,
-    positions,
+    positions: onChainPositions,
     usdcBalance: walletState.usdcBalance,
     isAiAutonomyEnabled,
     backgroundModeEnabled: keepAlive.backgroundModeEnabled,
@@ -1351,12 +1309,40 @@ export default function App() {
         </div>
       )}
 
+      {/* Floating Fail-Closed Red Toast Alert (always visible even when scrolled) */}
+      {terminalNotice && terminalNotice.type === 'error' && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="fixed bottom-4 right-4 z-[60] max-w-md bg-rose-950/95 border-2 border-rose-500 text-rose-100 px-3.5 py-2.5 rounded-lg shadow-[0_0_24px_rgba(244,63,94,0.5)] flex items-start gap-2.5 text-xs font-mono-military"
+        >
+          <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <div className="font-bold text-rose-300 text-[10px] uppercase tracking-wider">
+              ERROR ON-CHAIN · OPERACIÓN ABORTADA (FAIL-CLOSED)
+            </div>
+            <p className="text-rose-100 break-words leading-snug mt-0.5">
+              {terminalNotice.message}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTerminalNotice(null)}
+            aria-label="Cerrar alerta"
+            className="text-rose-300 hover:text-white cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {/* Inline Tactical Notice Banner */}
       {terminalNotice && (
         <div
+          role={terminalNotice.type === 'error' ? 'alert' : 'status'}
           className={`mx-2 mt-1.5 px-3 py-1.5 rounded border text-xs flex items-center justify-between gap-2 ${
             terminalNotice.type === 'error'
-              ? 'bg-rose-950/85 border-rose-500 text-rose-200'
+              ? 'bg-rose-950/90 border-rose-500 text-rose-200'
               : 'bg-emerald-950/85 border-emerald-500 text-emerald-200'
           }`}
         >
@@ -1369,6 +1355,7 @@ export default function App() {
             <span className="truncate">{terminalNotice.message}</span>
           </div>
           <button
+            type="button"
             onClick={() => setTerminalNotice(null)}
             className="text-slate-300 hover:text-white cursor-pointer shrink-0"
           >
@@ -1379,14 +1366,39 @@ export default function App() {
 
       {/* Main Warfare Terminal Workspace */}
       <main className="flex-1 p-2 max-w-[1920px] mx-auto w-full flex flex-col gap-2.5 min-w-0">
+        {/* UNIFIED MASTER L1 COMMAND BAR (Single Master Switch + Kill Switch + OMS 45s + Circuit Breakers L1 + Collapsible Conexiones en Vivo) */}
+        <UnifiedL1CommandBar
+          isMasterEngineRunning={isAiAutonomyEnabled}
+          onToggleMasterEngine={toggleAiAutonomy}
+          onKillSwitch={handleKillSwitchLive}
+          onReconcileOms={handleReconcileOms}
+          onSyncWallet={async () => {
+            if (walletState.address) {
+              await handleImportWallet(walletState.address, true);
+            }
+          }}
+          walletAddress={walletState.address}
+          agentAuthorized={Boolean(walletState.agentWallet?.privateKey)}
+          liveEquityUsd={liveEquityUsd}
+          openPositionsCount={onChainPositions.length}
+          circuitBreaker={circuitBreaker}
+          riskLimits={DEFAULT_PRO_RISK_LIMITS}
+          executionQuality={executionQuality}
+          omsReport={omsReport}
+          lastOmsSyncAt={lastOmsSyncAt}
+          isReconnecting={isWalletReconnecting}
+          onPushAlert={pushTerminalAlert}
+        />
+
         {/* Responsive Grid: Fits cleanly within viewport on Laptop/Desktop/Mobile */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 items-start">
           {/* Main Area (8 cols on LG+) */}
           <div className="lg:col-span-8 flex flex-col gap-2.5 min-w-0">
-            {/* Top Workspace Tab Switcher */}
+            {/* Top Workspace Tab Switcher (3 unified tabs, zero duplicate Bot Pro tab) */}
             <div className="flex flex-wrap items-center justify-between bg-[#08121d] p-1 rounded border border-cyan-900/60 gap-1.5">
               <div className="flex flex-wrap items-center gap-1 text-xs">
                 <button
+                  type="button"
                   onClick={() => handleSwitchWorkspaceTab('CHART')}
                   className={`px-2.5 py-1 rounded font-warfare font-bold text-[11px] uppercase transition-all cursor-pointer ${
                     mainWorkspaceTab === 'CHART'
@@ -1398,6 +1410,7 @@ export default function App() {
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => handleSwitchWorkspaceTab('ORACLE')}
                   className={`px-2.5 py-1 rounded font-warfare font-bold text-[11px] uppercase flex items-center gap-1 transition-all cursor-pointer ${
                     mainWorkspaceTab === 'ORACLE'
@@ -1422,6 +1435,7 @@ export default function App() {
                 </button>
 
                 <button
+                  type="button"
                   onClick={() => handleSwitchWorkspaceTab('SWEEPS')}
                   className={`px-2.5 py-1 rounded font-warfare font-bold text-[11px] uppercase flex items-center gap-1 transition-all cursor-pointer ${
                     mainWorkspaceTab === 'SWEEPS'
@@ -1437,7 +1451,7 @@ export default function App() {
                         : 'bg-black text-slate-400 border border-slate-700'
                     }`}
                   >
-                    {isAiAutonomyEnabled ? 'IA ON' : 'IA OFF'}
+                    {isAiAutonomyEnabled ? 'L1 ON' : 'L1 OFF'}
                   </span>
                 </button>
               </div>
@@ -1498,10 +1512,8 @@ export default function App() {
                   cvdDelta={cvdDelta}
                   selectedProtocol={selectedProtocol}
                   walletState={walletState}
-                  positions={positions}
                   oracleData={oracleData}
                   isAiAutonomyEnabled={isAiAutonomyEnabled}
-                  toggleAiAutonomy={toggleAiAutonomy}
                   autonomousStatus={autonomousStatus}
                   unifiedVerdict={unifiedVerdict}
                   shieldStatusMessage={shieldStatusMessage}
@@ -1515,8 +1527,6 @@ export default function App() {
                   winRatePct={winRatePct}
                   sessionStats={sessionStats}
                   onResetBotSession={resetBotSession}
-                  onClosePosition={handleClosePosition}
-                  onImportWallet={handleImportWallet}
                   learningProfile={learningProfile}
                   onResetMemory={handleResetAllMemory}
                   onOpenVault={() => setShowVaultModal(true)}
@@ -1529,23 +1539,29 @@ export default function App() {
               )}
             </div>
 
-            {/* Positions Table in main area */}
+            {/* SINGLE Unified Positions Table (100% Hyperliquid On-Chain clearinghouseState + OMS 45s) */}
             <div className="min-w-0">
               <PositionsManager
-                positions={positions}
-                assets={assets}
-                hyperliquidPositions={walletState.hyperliquidState?.positions || []}
-                hyperliquidOpenOrders={walletState.hyperliquidState?.openOrders || []}
+                onChainPositions={onChainPositions}
+                hyperliquidOpenOrders={onChainSnapshot.openOrders}
                 hyperliquidFills={walletState.hyperliquidState?.recentFills || []}
                 lastFeedUpdateAt={lastFeedUpdateAt}
+                lastWalletSyncAt={onChainSnapshot.lastSyncedAt}
                 wsConnected={wsConnected}
-                onClosePosition={handleClosePosition}
+                isReconnecting={isWalletReconnecting}
+                reconnectError={onChainSnapshot.reconnectError}
+                omsReport={omsReport}
                 onCloseHyperliquidPosition={handleCloseHyperliquidPosition}
+                onPartialCloseHyperliquidPosition={handlePartialCloseHyperliquidPosition}
                 onCancelHyperliquidOrder={handleCancelHyperliquidOrder}
                 onActivateBreakEvenHyperliquid={(coin, szi, entryPx) =>
                   handleActivateBreakEvenOnChain(coin, szi, entryPx, false)
                 }
-                onSetBreakEven={handleSetBreakEven}
+                onSyncWalletNow={async () => {
+                  if (walletState.address) {
+                    await handleImportWallet(walletState.address, true);
+                  }
+                }}
                 closedPositionsCount={closedCount}
                 totalPnl={totalRealizedPnl}
                 tradeLogs={tradeLogs}
@@ -1583,7 +1599,12 @@ export default function App() {
               selectedProtocol={selectedProtocol}
               walletState={walletState}
               onExecuteOrder={handleExecuteOrder}
-              onOpenVault={() => setShowVaultModal(true)}
+              onOrderError={(exactError) => {
+                tacticalAudio.playKlaxon();
+                setTerminalNotice({ type: 'error', message: exactError });
+              }}
+              circuitBreakerAllowed={circuitBreaker.allowed}
+              circuitBreakerReasons={circuitBreaker.reasons}
               isOracleBlocked={isDataStale || (!oracleData.gate.allowLong && !oracleData.gate.allowShort)}
               oracleBlockReason={oracleData.gate.reason}
               oracleGate={oracleData.gate}
@@ -1649,7 +1670,7 @@ export default function App() {
           oracleVerdict: oracleData.verdict.type,
           isOracleBlocked: oracleData.trend1h.isBlocked,
         }}
-        positions={positions}
+        positions={onChainPositions}
       />
     </div>
   );

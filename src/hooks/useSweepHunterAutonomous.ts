@@ -67,6 +67,7 @@ interface UseSweepHunterAutonomousProps {
   selectedProtocol: ProtocolId;
   walletState: Web3WalletState;
   positions: Position[];
+  circuitBreakerGate?: { allowed: boolean; reasons: string[] };
   onExecuteOrder: (order: {
     id?: string;
     symbol: string;
@@ -83,9 +84,8 @@ interface UseSweepHunterAutonomousProps {
     entryPriceOverride?: number;
     source?: 'AUTONOMOUS_AI' | 'MANUAL_OPERATOR';
   }) => void;
-  onClosePosition: (id: string, partial?: boolean) => void;
-  onSetBreakEven: (id: string) => void;
-  onUpdateStopLoss: (id: string, newStopLoss: number) => void;
+  onOrderError?: (exactMessage: string) => void;
+  onSyncWallet?: () => Promise<void> | void;
   btcCandles15m?: CandleData[];
   btcPrice?: number;
   cloudTelemetry?: CloudTelemetryState;
@@ -104,10 +104,10 @@ export function useSweepHunterAutonomous({
   selectedProtocol,
   walletState,
   positions,
+  circuitBreakerGate,
   onExecuteOrder,
-  onClosePosition,
-  onSetBreakEven,
-  onUpdateStopLoss,
+  onOrderError,
+  onSyncWallet,
   btcCandles15m = [],
   btcPrice,
   cloudTelemetry,
@@ -508,221 +508,8 @@ export function useSweepHunterAutonomous({
     unifiedVerdict.authorized,
   ]);
 
-  // "ESCUDO VERDE PLUS": BE en +1.0R (+0.15% fees), Trailing +1.5R (0.8R), parcial 50% solo si nocional >= $30
-  useEffect(() => {
-    if (!isLivePriceSynced || !positions.length) return;
-    const hlPositions = walletState.hyperliquidState?.positions || [];
-
-    positions.forEach((pos) => {
-      if (closingPositionIdsRef.current.has(pos.id)) return;
-      const coin = pos.symbol.replace('-PERP', '').toUpperCase();
-      // If Hyperliquid L1 is connected and already tracks this coin on-chain, the on-chain HL Escudo loop
-      // below is the single source of truth (prevents duplicate BE + TP/Partial dispatches on the same asset).
-      if (pos.protocol === 'HYPERLIQUID' && walletState.address) {
-        const hasLiveOnChain = hlPositions.some(
-          (item: any) =>
-            String(item?.position?.coin || '').toUpperCase() === coin &&
-            Math.abs(parseFloat(item?.position?.szi || '0')) > 0
-        );
-        if (hasLiveOnChain) {
-          return;
-        }
-      }
-
-      const assetLive = assets.find((a) => a.symbol === pos.symbol);
-      const markPrice = assetLive ? assetLive.currentPrice : pos.markPrice;
-      if (!markPrice || markPrice <= 0) return;
-
-      let initialSl = initialSlMapRef.current.get(pos.id) || pos.initialStopLoss;
-      if (!initialSl || initialSl <= 0) {
-        const candidateSl =
-          pos.stopLoss && pos.stopLoss > 0
-            ? pos.stopLoss
-            : roundAdaptivePrice(pos.side === 'LONG' ? pos.entryPrice * 0.985 : pos.entryPrice * 1.015);
-        const isAlreadyAtBe =
-          pos.side === 'LONG' ? candidateSl >= pos.entryPrice : candidateSl <= pos.entryPrice;
-        initialSl = isAlreadyAtBe
-          ? roundAdaptivePrice(pos.side === 'LONG' ? pos.entryPrice * 0.985 : pos.entryPrice * 1.015)
-          : candidateSl;
-        initialSlMapRef.current.set(pos.id, initialSl);
-      }
-
-      // 1. Take Profit hit check
-      if (pos.takeProfit) {
-        const isTpHit =
-          pos.side === 'LONG' ? markPrice >= pos.takeProfit : markPrice <= pos.takeProfit;
-
-        if (isTpHit) {
-          closingPositionIdsRef.current.add(pos.id);
-          tacticalAudio.playCashRegister();
-          tacticalAudio.speakTacticalVoice(
-            `¡Cachín! Take profit alcanzado en ${pos.symbol}. Ganancia positiva de más ${pos.pnl.toFixed(2)} dólares asegurada.`,
-            { priority: 'high' }
-          );
-          TacticalNotificationService.notifyTakeProfit(pos.symbol, pos.pnl);
-          onClosePosition(pos.id);
-
-          const existing = tradeLogsRef.current.find(
-            (t) => t.id === pos.id || (t.symbol === pos.symbol && t.status === 'OPEN')
-          );
-
-          const closedTrade: SweepHunterTradeLog = existing
-            ? {
-                ...existing,
-                status: 'CLOSED_TP',
-                exitPrice: markPrice,
-                pnl: Number(pos.pnl.toFixed(2)),
-                roe: Number(pos.roe.toFixed(2)),
-                closedAt: Date.now(),
-              }
-            : {
-                id: pos.id,
-                timestamp: pos.openedAt,
-                closedAt: Date.now(),
-                symbol: pos.symbol,
-                side: pos.side,
-                entryPrice: pos.entryPrice,
-                exitPrice: markPrice,
-                margin: pos.margin,
-                leverage: pos.leverage,
-                takeProfit: pos.takeProfit,
-                stopLoss: pos.stopLoss || 0,
-                status: 'CLOSED_TP',
-                pnl: Number(pos.pnl.toFixed(2)),
-                roe: Number(pos.roe.toFixed(2)),
-                strategyUsed: 'Cerebro Único · Take Profit',
-                reason: 'Objetivo TP alcanzado bajo supervisión del Escudo Verde Plus.',
-                protocol: (pos.protocol || selectedProtocol) as ProtocolId,
-                txHash: `0x${pos.id}`,
-                source: 'AUTONOMOUS_AI',
-              };
-
-          recordTradeEvent(closedTrade);
-          setShieldStatusMessage(`TP COBRADO en ${pos.symbol}: +$${pos.pnl.toFixed(2)} USDC asegurados.`);
-          return;
-        }
-      }
-
-      // 2. Stop Loss (or Trailing Profit Stop!) hit check
-      if (pos.stopLoss) {
-        const isSlHit =
-          pos.side === 'LONG' ? markPrice <= pos.stopLoss : markPrice >= pos.stopLoss;
-
-        if (isSlHit) {
-          closingPositionIdsRef.current.add(pos.id);
-          const isProfitExit = pos.pnl > 0;
-          if (isProfitExit) {
-            tacticalAudio.playCashRegister();
-            tacticalAudio.speakTacticalVoice(
-              `¡Cachín! Trailing stop verde ejecutado en ${pos.symbol}. Saliendo en positivo con más ${pos.pnl.toFixed(2)} dólares.`,
-              { priority: 'high' }
-            );
-            TacticalNotificationService.notifyTakeProfit(pos.symbol, pos.pnl);
-          } else {
-            tacticalAudio.playKlaxon();
-            tacticalAudio.speakTacticalVoice(`Stop loss ejecutado en ${pos.symbol}. Capital defendido.`);
-            TacticalNotificationService.notifyStopLoss(pos.symbol, pos.pnl);
-          }
-          onClosePosition(pos.id);
-
-          const existing = tradeLogsRef.current.find(
-            (t) => t.id === pos.id || (t.symbol === pos.symbol && t.status === 'OPEN')
-          );
-
-          const closedTrade: SweepHunterTradeLog = existing
-            ? {
-                ...existing,
-                status: isProfitExit ? 'CLOSED_TP' : 'CLOSED_SL',
-                exitPrice: markPrice,
-                pnl: Number(pos.pnl.toFixed(2)),
-                roe: Number(pos.roe.toFixed(2)),
-                closedAt: Date.now(),
-              }
-            : {
-                id: pos.id,
-                timestamp: pos.openedAt,
-                closedAt: Date.now(),
-                symbol: pos.symbol,
-                side: pos.side,
-                entryPrice: pos.entryPrice,
-                exitPrice: markPrice,
-                margin: pos.margin,
-                leverage: pos.leverage,
-                takeProfit: pos.takeProfit || 0,
-                stopLoss: pos.stopLoss,
-                status: isProfitExit ? 'CLOSED_TP' : 'CLOSED_SL',
-                pnl: Number(pos.pnl.toFixed(2)),
-                roe: Number(pos.roe.toFixed(2)),
-                strategyUsed: isProfitExit
-                  ? 'Cerebro Único · Trailing Verde Asegurado'
-                  : 'Cerebro Único · Stop Defensivo',
-                reason: isProfitExit
-                  ? 'Trailing stop del Escudo Verde Plus cerró la operación en ganancia neta.'
-                  : 'Stop loss ejecutado; patrón registrado para calibración anti-pérdida.',
-                protocol: (pos.protocol || selectedProtocol) as ProtocolId,
-                txHash: `0x${pos.id}`,
-                source: 'AUTONOMOUS_AI',
-              };
-
-          recordTradeEvent(closedTrade);
-          return;
-        }
-      }
-
-      // 3. Evaluate Escudo Verde Plus (+1.0R BE -> +0.15%, +1.5R Trailing 0.8R, partials >= $30 strictly)
-      const notionalUsd = Math.min(pos.margin * pos.leverage, pos.size * markPrice);
-      const escudo = evaluateEscudoVerdePlus({
-        side: pos.side,
-        entryPrice: pos.entryPrice,
-        initialSl,
-        markPrice,
-        currentSl: pos.stopLoss || 0,
-        notionalUsd,
-        partialTaken: Boolean(pos.partialTaken) || partialLockedIdsRef.current.has(pos.id),
-      });
-
-      if (
-        escudo.takePartial50 &&
-        notionalUsd >= ARES_RISK_CONFIG.minNotionalForPartials &&
-        !partialLockedIdsRef.current.has(pos.id)
-      ) {
-        partialLockedIdsRef.current.add(pos.id);
-        onClosePosition(pos.id, true);
-        tacticalAudio.playCashRegister();
-        tacticalAudio.speakTacticalVoice(
-          `¡Cachín! Escudo Verde Plus cobró 50 por ciento en ${pos.symbol}. Resto protegido.`,
-          { priority: 'high' }
-        );
-        TacticalNotificationService.notifyEscudoVerde(pos.symbol, escudo.reason);
-        setShieldStatusMessage(`ESCUDO VERDE PLUS (${pos.symbol}): ${escudo.reason}`);
-        return; // Wait next tick with updated 50% size before touching SL
-      }
-
-      if (escudo.moveSlTo !== null) {
-        onUpdateStopLoss(pos.id, escudo.moveSlTo);
-        if (escudo.stage === 'BREAK_EVEN' && !feeBreakEvenIdsRef.current.has(pos.id)) {
-          feeBreakEvenIdsRef.current.add(pos.id);
-          tacticalAudio.playVictory();
-          tacticalAudio.speakTacticalVoice(
-            `Seguro Break Even en 1R activado en ${pos.symbol}. Comisiones L1 cubiertas.`
-          );
-          TacticalNotificationService.notifyEscudoVerde(pos.symbol, escudo.reason);
-        }
-        setShieldStatusMessage(`ESCUDO VERDE PLUS (${pos.symbol}): ${escudo.reason}`);
-      }
-    });
-  }, [
-    assets,
-    isLivePriceSynced,
-    positions,
-    onClosePosition,
-    onSetBreakEven,
-    onUpdateStopLoss,
-    recordTradeEvent,
-    selectedProtocol,
-    walletState.address,
-    walletState.hyperliquidState?.positions,
-  ]);
+  // 100% On-Chain Only: Local simulated position management loop removed completely.
+  // Escudo Verde Plus operates EXCLUSIVELY on real Hyperliquid clearinghouseState positions below.
 
   // "SEGURO BREAK-EVEN & ESCUDO VERDE ON-CHAIN": Automatically protect ALL live Hyperliquid positions synced from L1
   useEffect(() => {
@@ -955,9 +742,30 @@ export function useSweepHunterAutonomous({
         return false;
       }
 
-      // Enforce maxConcurrentPositions limit across local + live Hyperliquid positions
+      // Enforce Circuit Breakers L1 (Daily Max Loss, HWM Drawdown, Exposure, Correlated Alts)
+      if (circuitBreakerGate && !circuitBreakerGate.allowed) {
+        const cbReason = circuitBreakerGate.reasons.join(' | ') || 'Circuit Breaker L1 activado.';
+        setAutonomousStatus('BLOCKED_SAFETY');
+        setLastDecision({
+          id: `cb_${Date.now()}`,
+          timestamp: Date.now(),
+          action: 'HOLD',
+          authorized: false,
+          confidence: verdict.unifiedScore,
+          strategy: `Circuit Breakers L1 · Bloqueo (${targetAsset.symbol})`,
+          reasoning: cbReason,
+          oracleStatus: `BTC 1H ${oracleData.trend1h.variationPct}%`,
+          sweepSignal: verdict.sweepSignal.type,
+          riskEvaluation: 'Motor L1 detenido por Circuit Breaker',
+          threatLevel: 'CRÍTICO',
+          source: 'DETERMINISTIC_ENGINE',
+        });
+        onOrderError?.(cbReason);
+        return false;
+      }
+
+      // Enforce maxConcurrentPositions strictly across real on-chain Hyperliquid positions
       const openCoinSet = new Set<string>();
-      positionsRef.current.forEach((p) => openCoinSet.add(p.symbol.replace('-PERP', '').toUpperCase()));
       (hlPositionsRef.current || []).forEach((item: any) => {
         const c = String(item?.position?.coin || '').toUpperCase();
         if (c && Math.abs(parseFloat(item?.position?.szi || '0')) > 0) openCoinSet.add(c);
@@ -972,6 +780,7 @@ export function useSweepHunterAutonomous({
 
       // Respect SKIP_MIN_NOTIONAL without fake fills
       if (!verdict.sizing.allowed || verdict.recommendedMarginUsdc <= 0) {
+        const reason = verdict.sizing.reason || `SKIP_MIN_NOTIONAL (< $${ARES_RISK_CONFIG.minNotionalUsd})`;
         setAutonomousStatus('BLOCKED_SAFETY');
         setLastDecision({
           id: `min_ntl_${Date.now()}`,
@@ -980,18 +789,20 @@ export function useSweepHunterAutonomous({
           authorized: false,
           confidence: verdict.unifiedScore,
           strategy: `Cerebro Único · ${targetAsset.symbol}`,
-          reasoning: verdict.sizing.reason || `SKIP_MIN_NOTIONAL (< $${ARES_RISK_CONFIG.minNotionalUsd})`,
+          reasoning: reason,
           oracleStatus: `BTC 1H ${oracleData.trend1h.variationPct}%`,
           sweepSignal: verdict.sweepSignal.type,
           riskEvaluation: `Balance $${numericUsdcBalance.toFixed(2)} USDC · 5x ISOLATED`,
           threatLevel: 'BAJO',
           source: 'DETERMINISTIC_ENGINE',
         });
+        onOrderError?.(reason);
         return false;
       }
 
-      // Require real connected wallet & Agent private key
+      // Require real connected wallet & Agent private key (Fail-Closed: zero local fallback)
       if (!walletState.address || !walletState.agentWallet?.privateKey) {
+        const authErr = `Señal ${verdict.action} en ${targetAsset.symbol} abortada (Fail-Closed): conecta tu Wallet 0x y autoriza el Agent L1 en la barra superior antes de operar en Hyperliquid.`;
         setAutonomousStatus('BLOCKED_SAFETY');
         setLastDecision({
           id: `auth_${Date.now()}`,
@@ -1000,13 +811,14 @@ export function useSweepHunterAutonomous({
           authorized: false,
           confidence: verdict.unifiedScore,
           strategy: 'Cerebro Único · Enlace Agent L1 Requerido',
-          reasoning: `Señal ${verdict.action} en ${targetAsset.symbol} lista (${verdict.unifiedScore}%), pero no hay Agent Wallet autorizada para firmar órdenes reales en ${selectedProtocol}. Abre la Bóveda Web3 -> AGENT WALLET L1.`,
+          reasoning: authErr,
           oracleStatus: `BTC 1H ${oracleData.trend1h.color}`,
           sweepSignal: verdict.sweepSignal.type,
           riskEvaluation: 'Sin firma Agent Wallet',
           threatLevel: 'MEDIO',
           source: 'DETERMINISTIC_ENGINE',
         });
+        onOrderError?.(authErr);
         return false;
       }
 
@@ -1202,8 +1014,12 @@ export function useSweepHunterAutonomous({
         if (finalVoice) {
           tacticalAudio.speakTacticalVoice(finalVoice);
         }
+        // Pull fresh real clearinghouseState immediately (never fabricate local position cards)
+        onSyncWallet?.();
+        setTimeout(() => onSyncWallet?.(), 1200);
         return true;
       } catch (execErr: any) {
+        const exactError = execErr?.message || 'Hyperliquid L1 rechazó la ejecución de la orden.';
         tacticalAudio.playKlaxon();
         setAutonomousStatus('BLOCKED_SAFETY');
         setLastDecision({
@@ -1213,13 +1029,14 @@ export function useSweepHunterAutonomous({
           authorized: false,
           confidence: verdict.unifiedScore,
           strategy: `Cerebro Único · Rechazo Real de Exchange (${targetAsset.symbol})`,
-          reasoning: execErr?.message || 'Exchange rechazó la ejecución de la orden.',
+          reasoning: exactError,
           oracleStatus: `BTC 1H ${oracleData.trend1h.color}`,
           sweepSignal: verdict.sweepSignal.type,
-          riskEvaluation: 'Orden no ejecutada en L1',
+          riskEvaluation: 'Fail-Closed: orden abortada en L1',
           threatLevel: 'ALTO',
           source: 'DETERMINISTIC_ENGINE',
         });
+        onOrderError?.(exactError);
         return false;
       } finally {
         clientLockCoinsRef.current.delete(targetCoin);
@@ -1229,12 +1046,15 @@ export function useSweepHunterAutonomous({
       activeAsset,
       bestAsk,
       bestBid,
+      circuitBreakerGate,
       cvdDelta,
       geminiVetoEnabled,
       isLivePriceSynced,
       learningProfile.adaptiveLeverageCap,
       numericUsdcBalance,
       onExecuteOrder,
+      onOrderError,
+      onSyncWallet,
       oracleData,
       orderbookImbalance,
       recordDecisionEvent,

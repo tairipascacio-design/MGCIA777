@@ -173,21 +173,16 @@ export const TacticalAiPanel: React.FC<TacticalAiPanelProps> = ({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            tacticalAudio.playClick();
-            onToggleAutoPilot();
-          }}
-          className={`px-2 py-0.5 rounded text-[10px] font-mono-military font-bold border transition-all cursor-pointer shrink-0 ${
+        <span
+          className={`px-2 py-0.5 rounded text-[10px] font-mono-military font-bold border shrink-0 ${
             autoPilotEnabled
-              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.35)] animate-pulse'
-              : 'bg-black/60 text-slate-400 border-slate-700 hover:border-slate-500'
+              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/70'
+              : 'bg-black/60 text-slate-400 border-slate-700'
           }`}
-          title="Activa o detiene la ejecución autónoma unificada"
+          title="Controlado desde el switch maestro único INICIAR / DETENER ARES-X L1"
         >
-          {autoPilotEnabled ? 'IA AUTÓNOMA ON' : 'IA AUTÓNOMA OFF'}
-        </button>
+          {autoPilotEnabled ? 'MOTOR L1 ACTIVO' : 'L1 EN ESPERA'}
+        </span>
       </div>
 
       <div className="p-2.5 flex flex-col gap-2 font-mono-military text-xs">
@@ -381,16 +376,16 @@ export const TacticalAiPanel: React.FC<TacticalAiPanelProps> = ({
           </div>
         </div>
 
-        {/* Local $0 API Engine & Optional Gemini Veto Toggle */}
+        {/* Unified Brain -> Circuit Breakers -> Hyperliquid L1 Pipeline */}
         <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#071019] border border-slate-800 text-[10px]">
           <div className="min-w-0">
             <span className="text-emerald-300 font-bold block truncate">
-              MOTOR LOCAL $0 API (5 MOTORES + ORÁCULO)
+              FLUJO UNIFICADO: ARES-X → CIRCUIT BREAKERS → L1 (ALO)
             </span>
             <span className="text-[9px] text-slate-400 block truncate">
               {geminiVetoEnabled
-                ? 'Veto Gemini opcional ACTIVO antes del disparo'
-                : 'Ejecución directa 100% local · Gemini solo bajo demanda'}
+                ? 'Veto Gemini opcional ACTIVO antes del disparo on-chain'
+                : 'Ejecución real directa en Hyperliquid L1 · Cero simulación'}
             </span>
           </div>
           {onToggleGeminiVeto && (
@@ -405,7 +400,7 @@ export const TacticalAiPanel: React.FC<TacticalAiPanelProps> = ({
                   ? 'bg-purple-950/90 border-purple-500 text-purple-200'
                   : 'bg-black/80 border-slate-700 text-slate-400 hover:text-white'
               }`}
-              title="Activa o desactiva el filtro de veto opcional con Gemini antes de ejecutar órdenes"
+              title="Activa o desactiva el filtro de veto opcional con Gemini antes de ejecutar órdenes reales"
             >
               {geminiVetoEnabled ? 'VETO GEMINI: ON' : 'VETO GEMINI: OFF'}
             </button>

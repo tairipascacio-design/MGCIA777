@@ -34,7 +34,9 @@ interface OrderExecutionPanelProps {
     cloid?: string;
     entryPriceOverride?: number;
   }) => void;
-  onOpenVault?: () => void;
+  onOrderError?: (exactMessage: string) => void;
+  circuitBreakerAllowed?: boolean;
+  circuitBreakerReasons?: string[];
   isOracleBlocked?: boolean;
   oracleBlockReason?: string;
   oracleGate?: OracleGate;
@@ -56,7 +58,9 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
   selectedProtocol,
   walletState,
   onExecuteOrder,
-  onOpenVault,
+  onOrderError,
+  circuitBreakerAllowed = true,
+  circuitBreakerReasons = [],
   isOracleBlocked = false,
   oracleBlockReason = '',
   oracleGate,
@@ -153,33 +157,42 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
     setExecutionError(null);
     setExecutionReceipt(null);
 
-    if (isTotalFreeze) {
+    const failClosed = (msg: string) => {
       tacticalAudio.playKlaxon();
-      setExecutionError(
+      setExecutionError(msg);
+      onOrderError?.(msg);
+    };
+
+    if (isTotalFreeze) {
+      failClosed(
         `DATA_STALE / BLOQUEO TOTAL: ${oracleGate?.reason || oracleBlockReason || 'Conexión L1 degradada.'}`
       );
       return;
     }
     if (isSideBlockedByOracle) {
-      tacticalAudio.playKlaxon();
-      setExecutionError(
+      failClosed(
         `COMPUERTA DIRECCIONAL (${side} PAUSADO): ${oracleGate?.reason || oracleBlockReason}`
       );
       return;
     }
-    if (!walletState.address) {
-      tacticalAudio.playKlaxon();
-      setExecutionError('Conecta MetaMask o importa tu dirección (0x...) antes de enviar órdenes reales.');
+    if (!circuitBreakerAllowed) {
+      failClosed(
+        `CIRCUIT BREAKER L1: ${circuitBreakerReasons.join(' | ') || 'Límite de riesgo alcanzado.'}`
+      );
+      return;
+    }
+    if (!walletState.address || !walletState.agentWallet?.privateKey) {
+      failClosed(
+        'Fail-Closed L1: Conecta tu Wallet 0x y autoriza el Agent L1 desde el botón superior WALLET / AGENT L1 antes de enviar órdenes reales.'
+      );
       return;
     }
     if (amountUsdc <= 0 || amountUsdc > balance) {
-      tacticalAudio.playKlaxon();
-      setExecutionError(`Margen disponible real insuficiente ($${balance.toFixed(2)} USDC en Hyperliquid).`);
+      failClosed(`Margen disponible real insuficiente ($${balance.toFixed(2)} USDC en Hyperliquid).`);
       return;
     }
     if (notionalSize < ARES_RISK_CONFIG.minNotionalUsd) {
-      tacticalAudio.playKlaxon();
-      setExecutionError(
+      failClosed(
         `SKIP_MIN_NOTIONAL: Nocional $${notionalSize.toFixed(2)} < $${ARES_RISK_CONFIG.minNotionalUsd} USDC mínimo (colchón L1).`
       );
       return;
@@ -189,6 +202,10 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
       stopLoss && Number(stopLoss) > 0
         ? Number(stopLoss)
         : Number((side === 'LONG' ? currentPrice * 0.985 : currentPrice * 1.015).toFixed(2));
+    const autoProtectiveTp =
+      takeProfit && Number(takeProfit) > 0
+        ? Number(takeProfit)
+        : Number((side === 'LONG' ? currentPrice * 1.045 : currentPrice * 0.955).toFixed(2));
 
     const manualCloid = buildDeterministicCloid(
       `MANUAL:${activeAsset.symbol}:${side}:${amountUsdc}:${Math.floor(Date.now() / 5000)}`
@@ -203,9 +220,9 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
         leverage,
         marginMode,
         price: currentPrice,
-        takeProfit: takeProfit ? Number(takeProfit) : undefined,
+        takeProfit: autoProtectiveTp,
         stopLoss: autoProtectiveSl,
-        walletAddress: walletState.address || undefined,
+        walletAddress: walletState.address,
         agentWalletAddress: walletState.agentWallet?.address,
         agentPrivateKey: walletState.agentWallet?.privateKey,
         postOnly: postOnlyMaker,
@@ -228,7 +245,7 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
         margin: amountUsdc,
         leverage,
         marginMode,
-        takeProfit: takeProfit ? Number(takeProfit) : undefined,
+        takeProfit: autoProtectiveTp,
         stopLoss: autoProtectiveSl,
         protocol: selectedProtocol,
         txHash: dispatchResult.txHash,
@@ -236,8 +253,7 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
         entryPriceOverride: dispatchResult.filledAvgPx,
       });
     } catch (err: any) {
-      tacticalAudio.playKlaxon();
-      setExecutionError(err?.message || 'Error ejecutando orden en Hyperliquid L1.');
+      failClosed(err?.message || 'Hyperliquid L1 rechazó la orden.');
     } finally {
       setIsSubmitting(false);
     }
@@ -287,25 +303,21 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
       </div>
 
       <form onSubmit={handleSubmit} className="p-2.5 flex flex-col gap-2 font-mono-military text-xs">
-        {/* Agent Wallet Real Status */}
+        {/* Agent Wallet Real Status (Single Global Connection in Top Header) */}
         <div className="bg-black/60 p-1.5 rounded border border-slate-800 flex items-center justify-between gap-2 text-[10px]">
           <span className="text-slate-400 flex items-center gap-1">
             <Cpu className="w-3 h-3 text-cyan-400" />
-            FIRMA AGENT:
+            SESIÓN OMS / AGENT L1:
           </span>
           {walletState.agentWallet?.privateKey ? (
             <span className="text-emerald-400 font-bold truncate">
-              LISTA ({walletState.agentWallet.address.slice(0, 8)}...)
+              ACTIVA ({walletState.agentWallet.address.slice(0, 8)}...)
             </span>
           ) : (
-            <button
-              type="button"
-              onClick={() => onOpenVault?.()}
-              className="text-amber-300 hover:text-amber-200 underline font-bold flex items-center gap-1 cursor-pointer"
-            >
+            <span className="text-amber-300 font-semibold flex items-center gap-1">
               <Key className="w-3 h-3" />
-              <span>Autorizar Agent L1</span>
-            </button>
+              <span>Pendiente (barra superior)</span>
+            </span>
           )}
         </div>
 

@@ -766,6 +766,34 @@ class CloudSweepEngine {
     this.lastWsUpdateAt = Date.now();
   }
 
+  public forceReconnectWs(): { reconnecting: boolean; endpoint: string; timestamp: number } {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.removeAllListeners();
+        this.ws.terminate();
+      } catch {
+        // ignore close error
+      }
+      this.ws = null;
+    }
+    this.wsConnected = false;
+    this.wsIndex = (this.wsIndex + 1) % Math.max(1, HL_WS_ENDPOINTS.length);
+    this.connectHyperliquidWs();
+    return {
+      reconnecting: true,
+      endpoint: this.wsEndpointActive,
+      timestamp: Date.now(),
+    };
+  }
+
   private connectHyperliquidWs() {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1389,21 +1417,55 @@ class CloudSweepEngine {
       const levSig = await signL1Action(pk, levAction, levNonce);
       await postHyperliquidExchange({ action: levAction, nonce: levNonce, signature: levSig });
 
+      const entryRefPx = parseFloat(limitPx) || price;
+      const preSlDist = Math.abs(entryRefPx - effectiveSl) || entryRefPx * Math.max(0.01, (atrPct / 100) * 0.8);
+      const preTpPrice =
+        takeProfit2 > 0
+          ? takeProfit2
+          : roundAdaptivePrice(side === 'LONG' ? entryRefPx + preSlDist * 2.5 : entryRefPx - preSlDist * 2.5);
+      const exitBuy = !isBuy;
+      const tpTriggerPx = formatHlPrice(preTpPrice, meta.szDecimals);
+      const tpExecPx = formatHlPrice(exitBuy ? preTpPrice * 1.015 : preTpPrice * 0.985, meta.szDecimals);
+      const slTriggerPx = formatHlPrice(effectiveSl, meta.szDecimals);
+      const slExecPx = formatHlPrice(exitBuy ? effectiveSl * 1.02 : effectiveSl * 0.98, meta.szDecimals);
+
       const orderNonce = Date.now() + 2;
+      const batchOrders: any[] = [
+        {
+          a: meta.index,
+          b: isBuy,
+          p: limitPx,
+          s: sz,
+          r: false,
+          t: { limit: { tif: 'Alo' } },
+          c: cloid,
+        },
+      ];
+      if (parseFloat(tpTriggerPx) > 0) {
+        batchOrders.push({
+          a: meta.index,
+          b: exitBuy,
+          p: tpExecPx,
+          s: sz,
+          r: true,
+          t: { trigger: { isMarket: true, triggerPx: tpTriggerPx, tpsl: 'tp' } },
+        });
+      }
+      if (parseFloat(slTriggerPx) > 0) {
+        batchOrders.push({
+          a: meta.index,
+          b: exitBuy,
+          p: slExecPx,
+          s: sz,
+          r: true,
+          t: { trigger: { isMarket: true, triggerPx: slTriggerPx, tpsl: 'sl' } },
+        });
+      }
+
       const orderAction = {
         type: 'order',
-        orders: [
-          {
-            a: meta.index,
-            b: isBuy,
-            p: limitPx,
-            s: sz,
-            r: false,
-            t: { limit: { tif: 'Alo' } },
-            c: cloid,
-          },
-        ],
-        grouping: 'na',
+        orders: batchOrders,
+        grouping: batchOrders.length > 1 ? 'normalTpsl' : 'na',
       };
       const orderSig = await signL1Action(pk, orderAction, orderNonce);
       const execRes = await postHyperliquidExchange({
@@ -1415,7 +1477,10 @@ class CloudSweepEngine {
       this.recentCloids.set(cloid, Date.now());
       const st = execRes.data?.response?.data?.statuses?.[0];
 
-      if (st?.error || execRes.statusCode >= 400) {
+      if (st?.error || execRes.statusCode >= 400 || execRes.data?.status === 'err') {
+        const exactMsg =
+          st?.error ||
+          (typeof execRes.data?.response === 'string' ? execRes.data.response : JSON.stringify(execRes.data));
         this.recordCloudExecLog({
           id: `rej_${Date.now()}`,
           timestamp: Date.now(),
@@ -1428,7 +1493,7 @@ class CloudSweepEngine {
           leverage: sizing.leverage,
           routeUsed: execRes.routeUsed,
           status: 'REJECTED',
-          message: st?.error || JSON.stringify(execRes.data),
+          message: exactMsg,
         });
         return;
       }
@@ -1449,7 +1514,7 @@ class CloudSweepEngine {
         leverage: sizing.leverage,
         routeUsed: execRes.routeUsed,
         status: filledOid ? 'FILLED' : 'RESTING_MAKER',
-        message: `Global Multi-Mercado (${candidate.sweepType}) -> ${targetSymbol} Post-Only Maker OID ${filledOid || restingOid || 'OK'} vía ${execRes.routeUsed}`,
+        message: `Global Multi-Mercado (${candidate.sweepType}) -> ${targetSymbol} Post-Only Maker + TP/SL On-Chain (normalTpsl) OID ${filledOid || restingOid || 'OK'} vía ${execRes.routeUsed}`,
       });
 
       // Persist open trade to tactical memory & register bot CLOID/OID

@@ -4,6 +4,11 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { OrderSide, MarginMode } from '../types/trading';
 import { safeReadJson } from './safeFetch';
 import { ARES_RISK_CONFIG, buildDeterministicCloid } from '../config/aresRiskConfig';
+import {
+  buildHyperliquidEntryOrderAction,
+  buildHyperliquidPositionTriggerAction,
+  extractHyperliquidExchangeError,
+} from './onChainPositions';
 
 interface HlAssetMeta {
   index: number;
@@ -476,20 +481,13 @@ export const HyperliquidExchangeService = {
       }
 
       const nonce = Date.now() + 15;
-      const slAction = {
-        type: 'order',
-        orders: [
-          {
-            a: meta.index,
-            b: exitBuy,
-            p: slExecPx,
-            s: sizeWire,
-            r: true,
-            t: { trigger: { isMarket: true, triggerPx: slWire, tpsl: 'sl' } },
-          },
-        ],
-        grouping: 'na',
-      };
+      const slAction = buildHyperliquidPositionTriggerAction({
+        assetIndex: meta.index,
+        positionSide: effectiveSide,
+        sizeWire,
+        slTriggerPx: slWire,
+        slExecPx,
+      });
       const signature = await signL1Action(pk, slAction, nonce);
       const res = await fetch('/api/protocols/hyperliquid/exchange', {
         method: 'POST',
@@ -497,20 +495,17 @@ export const HyperliquidExchangeService = {
         body: JSON.stringify({ action: slAction, nonce, signature }),
       });
       const data = await safeReadJson(res, 'Hyperliquid Break-Even Trigger');
-      if (!res.ok || data?.status === 'err') {
-        const errMsg = typeof data?.response === 'string' ? data.response : JSON.stringify(data);
-        throw new Error(`Error activando Break-Even on-chain en ${coin}: ${errMsg}`);
+      const exactErr = extractHyperliquidExchangeError(data, res.status);
+      if (!res.ok || exactErr) {
+        throw new Error(`Hyperliquid SL Trigger (${coin}): ${exactErr || `HTTP ${res.status}`}`);
       }
       const firstStatus = data?.response?.data?.statuses?.[0];
-      if (firstStatus?.error) {
-        throw new Error(`Hyperliquid SL Trigger: ${firstStatus.error}`);
-      }
       const oid = firstStatus?.resting?.oid || firstStatus?.filled?.oid;
       return {
         ok: true,
         oid,
         stopPrice: parseFloat(slWire),
-        message: `Seguro Break-Even on-chain (${coin}) activado en $${slWire}${oid ? ` (OID ${oid})` : ''}.`,
+        message: `Seguro Break-Even on-chain (${coin}) registrado en Hyperliquid L1 (positionTpsl) a $${slWire}${oid ? ` (OID ${oid})` : ''}.`,
       };
     });
   },
@@ -712,22 +707,42 @@ export const HyperliquidExchangeService = {
         }
 
         const tif = postOnly && !reduceOnly ? 'Alo' : 'Ioc';
+        const exitBuy = !isBuy;
+        const tpWire =
+          !reduceOnly && takeProfit && Number.isFinite(takeProfit) && takeProfit > 0
+            ? formatHyperliquidPrice(takeProfit, meta.szDecimals)
+            : undefined;
+        const tpExecPx = tpWire
+          ? formatHyperliquidPrice(
+              exitBuy ? takeProfit! * 1.015 : takeProfit! * 0.985,
+              meta.szDecimals
+            )
+          : undefined;
+        const slWire =
+          !reduceOnly && stopLoss && Number.isFinite(stopLoss) && stopLoss > 0
+            ? formatHyperliquidPrice(stopLoss, meta.szDecimals)
+            : undefined;
+        const slExecPx = slWire
+          ? formatHyperliquidPrice(
+              exitBuy ? stopLoss! * 1.02 : stopLoss! * 0.98,
+              meta.szDecimals
+            )
+          : undefined;
+
         const nonce = Date.now() + 1;
-        const orderAction = {
-          type: 'order',
-          orders: [
-            {
-              a: meta.index,
-              b: isBuy,
-              p: limitPx,
-              s: sz,
-              r: reduceOnly,
-              t: { limit: { tif } },
-              c: cloid,
-            },
-          ],
-          grouping: 'na',
-        };
+        const orderAction = buildHyperliquidEntryOrderAction({
+          assetIndex: meta.index,
+          isBuy,
+          limitPx,
+          sizeWire: sz,
+          tif,
+          reduceOnly,
+          cloid,
+          tpTriggerPx: tpWire,
+          tpExecPx,
+          slTriggerPx: slWire,
+          slExecPx,
+        });
 
         const signature = await signL1Action(pk, orderAction, nonce);
         const res = await fetch('/api/protocols/hyperliquid/exchange', {
@@ -739,11 +754,14 @@ export const HyperliquidExchangeService = {
         const data = await safeReadJson(res, 'Hyperliquid Exchange Order');
         if (!res.ok || data?.status === 'err') {
           const errMsg =
-            typeof data?.response === 'string' ? data.response : data?.error || JSON.stringify(data);
+            extractHyperliquidExchangeError(data, res.status) || `HTTP ${res.status}`;
           throw new Error(`Hyperliquid L1 rechazó la orden: ${errMsg}`);
         }
 
-        const firstStatus = data?.response?.data?.statuses?.[0];
+        const statuses: any[] = Array.isArray(data?.response?.data?.statuses)
+          ? data.response.data.statuses
+          : [];
+        const firstStatus = statuses[0];
         if (firstStatus?.error) {
           throw new Error(`Hyperliquid L1 (${tif}): ${firstStatus.error}`);
         }
@@ -769,65 +787,45 @@ export const HyperliquidExchangeService = {
           await cancelOidsBestEffort(pk, meta.index, orphanOids, 10);
         }
 
-        // Attach on-chain TP/SL triggers on fills (strictly reduce_only=true)
+        // Verify atomic normalTpsl child trigger statuses; if entry filled and a trigger leg errored, retry via positionTpsl
         let tpslBadge = '';
-        if (!reduceOnly && filled && (takeProfit || stopLoss)) {
-          try {
-            const triggerOrders: any[] = [];
-            const exitBuy = !isBuy;
-            const sizeWire = formatHyperliquidSize(totalSz, meta.szDecimals);
+        if (!reduceOnly && (tpWire || slWire)) {
+          const childStatuses = statuses.slice(1);
+          const childErrors = childStatuses
+            .map((st: any) => (typeof st?.error === 'string' ? st.error : ''))
+            .filter(Boolean);
 
-            if (takeProfit && Number.isFinite(takeProfit) && takeProfit > 0) {
-              const tpWire = formatHyperliquidPrice(takeProfit, meta.szDecimals);
-              const tpExecPx = formatHyperliquidPrice(
-                exitBuy ? takeProfit * 1.015 : takeProfit * 0.985,
-                meta.szDecimals
-              );
-              triggerOrders.push({
-                a: meta.index,
-                b: exitBuy,
-                p: tpExecPx,
-                s: sizeWire,
-                r: true,
-                t: { trigger: { isMarket: true, triggerPx: tpWire, tpsl: 'tp' } },
-              });
-            }
-
-            if (stopLoss && Number.isFinite(stopLoss) && stopLoss > 0) {
-              const slWire = formatHyperliquidPrice(stopLoss, meta.szDecimals);
-              const slExecPx = formatHyperliquidPrice(
-                exitBuy ? stopLoss * 1.02 : stopLoss * 0.98,
-                meta.szDecimals
-              );
-              triggerOrders.push({
-                a: meta.index,
-                b: exitBuy,
-                p: slExecPx,
-                s: sizeWire,
-                r: true,
-                t: { trigger: { isMarket: true, triggerPx: slWire, tpsl: 'sl' } },
-              });
-            }
-
-            if (triggerOrders.length > 0) {
-              const tpslNonce = Date.now() + 25;
-              const tpslAction = {
-                type: 'order',
-                orders: triggerOrders,
-                grouping: 'normalTpsl',
-              };
+          if (childErrors.length === 0 && childStatuses.length > 0) {
+            tpslBadge = ` + TP/SL On-Chain (${orderAction.grouping})`;
+          } else if (filled) {
+            const fallbackSizeWire = formatHyperliquidSize(totalSz, meta.szDecimals);
+            const tpslNonce = Date.now() + 25;
+            const tpslAction = buildHyperliquidPositionTriggerAction({
+              assetIndex: meta.index,
+              positionSide: isBuy ? 'LONG' : 'SHORT',
+              sizeWire: fallbackSizeWire,
+              tpTriggerPx: tpWire,
+              tpExecPx,
+              slTriggerPx: slWire,
+              slExecPx,
+            });
+            if (tpslAction.orders.length > 0) {
               const tpslSig = await signL1Action(pk, tpslAction, tpslNonce);
               const tpslRes = await fetch('/api/protocols/hyperliquid/exchange', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: tpslAction, nonce: tpslNonce, signature: tpslSig }),
               });
-              if (tpslRes.ok) {
-                tpslBadge = ' + TP/SL On-Chain Activo';
+              const tpslData = await safeReadJson(tpslRes, 'Hyperliquid positionTpsl');
+              const tpslErr = extractHyperliquidExchangeError(tpslData, tpslRes.status);
+              if (tpslRes.ok && !tpslErr) {
+                tpslBadge = ' + TP/SL On-Chain (positionTpsl)';
+              } else {
+                tpslBadge = ` [ALERTA TP/SL: ${tpslErr || 'Error registrando trigger'}]`;
               }
             }
-          } catch {
-            // Non-fatal if trigger sub-order couldn't be attached
+          } else if (childErrors.length > 0) {
+            tpslBadge = ` [ALERTA TP/SL: ${childErrors.join(' | ')}]`;
           }
         }
 
@@ -843,10 +841,10 @@ export const HyperliquidExchangeService = {
           filledAvgPx: avgPx,
           filledTotalSz: totalSz,
           protocolResponse: resting
-            ? `[Hyperliquid L1 POST-ONLY MAKER] ${coin} ${isBuy ? 'BUY' : 'SELL'} ${totalSz} @ $${limitPx} (OID ${oid} · cloid ${cloid.slice(0, 10)}...)`
+            ? `[Hyperliquid L1 POST-ONLY MAKER] ${coin} ${isBuy ? 'BUY' : 'SELL'} ${totalSz} @ $${limitPx} (OID ${oid} · cloid ${cloid.slice(0, 10)}...)${tpslBadge}`
             : filled
             ? `[Hyperliquid L1 FILL ${tif}] ${coin} ${isBuy ? 'BUY' : 'SELL'} ${totalSz} @ $${avgPx} (OID ${oid} · cloid ${cloid.slice(0, 10)}...)${tpslBadge}`
-            : `[Hyperliquid L1 ORDER ${tif}] ${coin} enviada (OID ${oid || nonce} · cloid ${cloid.slice(0, 10)}...)`,
+            : `[Hyperliquid L1 ORDER ${tif}] ${coin} enviada (OID ${oid || nonce} · cloid ${cloid.slice(0, 10)}...)${tpslBadge}`,
           raw: data,
         };
       } finally {

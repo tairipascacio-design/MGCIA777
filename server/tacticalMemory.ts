@@ -667,7 +667,7 @@ export function loadPersistedMemory(): PersistedMemoryState {
         isAiAutonomyEnabled: Boolean(parsed.isAiAutonomyEnabled),
         closedCount: Number(parsed.closedCount || 0),
         totalRealizedPnl: Number(parsed.totalRealizedPnl || 0),
-        openPositions: Array.isArray(parsed.openPositions) ? parsed.openPositions : [],
+        openPositions: [],
         tradeHistory,
         decisionHistory: Array.isArray(parsed.decisionHistory) ? parsed.decisionHistory : [],
         learningProfile: computeAdaptiveLearningProfile(tradeHistory),

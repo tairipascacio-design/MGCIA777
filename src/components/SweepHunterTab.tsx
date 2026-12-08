@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CryptoAsset, CandleData, Position } from '../types/trading';
+import { CryptoAsset, CandleData } from '../types/trading';
 import { ProtocolId, PROTOCOLS, Web3WalletState } from '../types/protocols';
 import { BtcOracleData } from '../services/btcOracleEngine';
 import {
@@ -33,7 +33,6 @@ import {
   Lock,
   Unlock,
   Power,
-  RefreshCw,
   Wallet,
   DollarSign,
   History,
@@ -42,13 +41,10 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   XCircle,
-  Key,
-  Check,
   Brain,
   RotateCcw,
 } from 'lucide-react';
 import { tacticalAudio } from '../utils/audio';
-import { getEthereumProvider } from '../utils/web3Wallet';
 import { ARES_RISK_CONFIG } from '../config/aresRiskConfig';
 import type { CloudTelemetryState } from '../hooks/useMarketStream';
 
@@ -58,18 +54,14 @@ interface SweepHunterTabProps {
   cvdDelta: number;
   selectedProtocol: ProtocolId;
   walletState: Web3WalletState;
-  positions: Position[];
   oracleData: BtcOracleData;
   isAiAutonomyEnabled: boolean;
-  toggleAiAutonomy: () => void;
   autonomousStatus: AutonomousAiStatus;
   tradeLogs: SweepHunterTradeLog[];
   lastDecision: SweepHunterDecision | null;
   decisionHistory: SweepHunterDecision[];
   totalAutonomousPnl: number;
   winRatePct: number;
-  onClosePosition: (id: string) => void;
-  onImportWallet?: (address: string) => Promise<boolean>;
   learningProfile?: AdaptiveLearningProfile;
   onResetMemory?: () => void;
   onOpenVault?: () => void;
@@ -93,18 +85,14 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
   cvdDelta,
   selectedProtocol,
   walletState,
-  positions,
   oracleData,
   isAiAutonomyEnabled,
-  toggleAiAutonomy,
   autonomousStatus,
   tradeLogs,
   lastDecision,
   decisionHistory,
   totalAutonomousPnl,
   winRatePct,
-  onClosePosition,
-  onImportWallet,
   learningProfile,
   onResetMemory,
   onOpenVault,
@@ -123,10 +111,6 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<'AUTONOMOUS_HUB' | 'AI_MEMORY' | 'RADAR_SCAN' | 'MATH_FORMULAS'>('AUTONOMOUS_HUB');
   const [confirmResetMemory, setConfirmResetMemory] = useState<boolean>(false);
-  const [tabWalletInput, setTabWalletInput] = useState<string>('');
-  const [isTabImporting, setIsTabImporting] = useState<boolean>(false);
-  const [tabImportSuccess, setTabImportSuccess] = useState<string | null>(null);
-  const [tabWalletError, setTabWalletError] = useState<string | null>(null);
   const [cloudActionMsg, setCloudActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [isCloudBusy, setIsCloudBusy] = useState<boolean>(false);
 
@@ -145,8 +129,6 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
   );
 
   const currentProto = PROTOCOLS[selectedProtocol];
-  const activeHunterPositions = positions;
-  const currentUnrealizedPnl = activeHunterPositions.reduce((acc, p) => acc + p.pnl, 0);
 
   // Status badge styling helper
   const renderStatusBadge = () => {
@@ -206,22 +188,20 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
 
   return (
     <div className="flex flex-col h-full bg-[#05090f] border border-cyan-900/60 rounded tactical-box overflow-hidden font-mono-military text-slate-100 shadow-[0_0_20px_rgba(6,182,212,0.15)]">
-      {/* Top Autonomy Commander Bar */}
+      {/* Top Autonomy Commander Bar (controlled solely by the Unified L1 Master Switch) */}
       <div className="flex flex-wrap items-center justify-between border-b border-cyan-950/80 bg-[#08121d] px-4 py-3 gap-3">
         <div className="flex items-center gap-3">
-          {/* Main AI Autonomy Switch Button */}
-          <button
-            onClick={toggleAiAutonomy}
-            className={`px-4 py-2 rounded-lg font-warfare font-extrabold text-xs uppercase tracking-wider flex items-center gap-2 transition-all cursor-pointer shadow-lg ${
+          <span
+            className={`px-3 py-1.5 rounded font-warfare font-extrabold text-xs uppercase tracking-wider inline-flex items-center gap-1.5 border ${
               isAiAutonomyEnabled
-                ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white border-2 border-emerald-400 shadow-[0_0_18px_rgba(16,185,129,0.5)]'
-                : 'bg-gradient-to-r from-slate-900 to-black text-slate-400 border border-slate-700 hover:border-slate-500'
+                ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/60'
+                : 'bg-black/70 text-slate-400 border-slate-700'
             }`}
-            title="Activa o desactiva la autonomía de la IA para comprar y vender automáticamente"
+            title="Controlado desde el switch maestro único ARES-X L1 en la barra superior"
           >
-            <Power className={`w-4 h-4 ${isAiAutonomyEnabled ? 'text-white animate-pulse' : 'text-slate-500'}`} />
-            <span>AUTONOMÍA IA: {isAiAutonomyEnabled ? 'ON (ACTIVA)' : 'OFF (DETENIDA)'}</span>
-          </button>
+            <Power className={`w-3.5 h-3.5 ${isAiAutonomyEnabled ? 'text-emerald-400 animate-pulse' : 'text-slate-500'}`} />
+            <span>NÚCLEO ARES-X L1: {isAiAutonomyEnabled ? 'ACTIVO' : 'EN ESPERA'}</span>
+          </span>
 
           {/* Dynamic Status Badge */}
           {renderStatusBadge()}
@@ -412,168 +392,6 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
         </div>
       </div>
 
-      {/* DIRECT IN-PANEL WALLET IMPORTER (No modal required) */}
-      <div className="mx-3 mt-2.5 p-3 rounded-lg bg-[#07101a] border border-cyan-800/80 shadow-md">
-        {walletState.address ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2.5">
-              <div className="p-1.5 rounded bg-emerald-950 border border-emerald-500/60 text-emerald-400">
-                <Check className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-warfare font-bold text-white uppercase text-[11px]">
-                    BILLETERA VINCULADA Y ACTIVA (HYPERLIQUID + IA):
-                  </span>
-                  <span className="font-mono bg-black/80 px-2 py-0.5 rounded text-cyan-300 font-bold border border-cyan-900 text-[11px]">
-                    {walletState.address}
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 text-[10px] text-slate-400 mt-0.5">
-                  <span>
-                    Saldo Hyperliquid:{' '}
-                    <strong className="text-emerald-400">
-                      ${walletState.hyperliquidState?.accountValue !== undefined ? walletState.hyperliquidState.accountValue.toFixed(2) : '0.00'} USDC
-                    </strong>
-                  </span>
-                  <span>|</span>
-                  <span>
-                    Gas Arbitrum: <strong className="text-amber-300">{walletState.ethBalance}</strong>
-                  </span>
-                  <span>|</span>
-                  <span className="text-cyan-400 font-bold">Identidad Unificada para Operador e IA</span>
-                </div>
-              </div>
-            </div>
-
-            <button
-              onClick={() => {
-                tacticalAudio.playClick();
-                setTabWalletInput(walletState.address || '');
-                setTabImportSuccess(null);
-                // Clear state to allow re-importing
-                localStorage.removeItem('ares_imported_address');
-                if (onImportWallet) {
-                  onImportWallet('');
-                }
-              }}
-              className="px-2.5 py-1 rounded bg-black/70 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px] cursor-pointer"
-            >
-              Cambiar Billetera
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-2 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-warfare font-bold text-white uppercase flex items-center gap-2">
-                <Key className="w-4 h-4 text-cyan-400 animate-pulse" />
-                VINCULAR TU BILLETERA (METAMASK / HYPERLIQUID USDC):
-              </span>
-              <span className="text-[10px] text-slate-400">
-                Lectura directa de balances on-chain y margen de futuros
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={tabWalletInput}
-                onChange={(e) => setTabWalletInput(e.target.value)}
-                placeholder="Pega aquí tu dirección pública (0x...)"
-                className="flex-1 min-w-[280px] bg-black/90 border border-cyan-900 focus:border-cyan-400 text-white font-mono px-3 py-2 rounded text-xs focus:outline-none"
-              />
-
-              <button
-                type="button"
-                onClick={() => {
-                  setTabWalletError(null);
-                  const provider = getEthereumProvider();
-                  if (provider?.selectedAddress) {
-                    setTabWalletInput(provider.selectedAddress);
-                    tacticalAudio.playClick();
-                  } else if (provider) {
-                    provider.request?.({ method: 'eth_requestAccounts' }).then((accs: string[]) => {
-                      if (accs && accs[0]) {
-                        setTabWalletInput(accs[0]);
-                        tacticalAudio.playClick();
-                      }
-                    }).catch(() => {});
-                  } else {
-                    setTabWalletError('MetaMask no detectado en esta vista. Pega tu dirección 0x... manualmente.');
-                  }
-                }}
-                className="px-3 py-2 rounded bg-black/80 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                title="Tomar dirección de MetaMask conectado"
-              >
-                <span>🦊 USAR METAMASK</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const text = await navigator.clipboard.readText();
-                    if (text) setTabWalletInput(text.trim());
-                    tacticalAudio.playClick();
-                  } catch {}
-                }}
-                className="px-3 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
-              >
-                Pegar
-              </button>
-
-              <button
-                type="button"
-                disabled={isTabImporting || !tabWalletInput.trim()}
-                onClick={async () => {
-                  setTabWalletError(null);
-                  if (!tabWalletInput.trim() || !tabWalletInput.startsWith('0x') || tabWalletInput.length !== 42) {
-                    setTabWalletError('Introduce una dirección Ethereum/Arbitrum válida de 42 caracteres (0x...).');
-                    return;
-                  }
-                  if (onImportWallet) {
-                    setIsTabImporting(true);
-                    setTabImportSuccess(null);
-                    const ok = await onImportWallet(tabWalletInput.trim());
-                    setIsTabImporting(false);
-                    if (ok) {
-                      setTabImportSuccess('Billetera vinculada exitosamente a Hyperliquid L1 y Arbitrum One.');
-                    }
-                  }
-                }}
-                className="px-4 py-2 rounded bg-gradient-to-r from-cyan-600 to-teal-600 hover:from-cyan-500 hover:to-teal-500 text-white font-warfare font-bold text-xs uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-40"
-              >
-                {isTabImporting ? (
-                  <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>CONSULTANDO...</span>
-                  </>
-                ) : (
-                  <>
-                    <Zap className="w-3.5 h-3.5" />
-                    <span>IMPORTAR Y LEER HYPERLIQUID (USDC)</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            {tabWalletError && (
-              <div className="p-2 rounded bg-rose-950/70 border border-rose-500/60 text-rose-200 text-[11px] flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                <span>{tabWalletError}</span>
-              </div>
-            )}
-
-            {tabImportSuccess && (
-              <div className="p-2 rounded bg-emerald-950/70 border border-emerald-500/60 text-emerald-300 text-[11px] flex items-center gap-2">
-                <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>{tabImportSuccess}</span>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
       {/* Main Tab Content */}
       <div className="flex-1 p-3 overflow-y-auto space-y-3">
         {/* SUBTAB 1: AUTONOMOUS HUB & LOGS */}
@@ -603,9 +421,9 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                             ? 'bg-purple-950/90 text-purple-200 border-purple-500'
                             : 'bg-black/70 text-emerald-300 border-emerald-500/50 hover:border-emerald-400'
                         }`}
-                        title="OFF = $0 consumo Gemini API (100% motor local). ON = consulta veto Gemini antes de disparar."
+                        title="OFF = ejecución directa ARES-X -> Motor L1 sin espera de veto IA. ON = consulta veto Gemini antes de disparar."
                       >
-                        {geminiVetoEnabled ? 'VETO GEMINI: ON' : 'LOCAL $0 API · VETO OFF'}
+                        {geminiVetoEnabled ? 'VETO GEMINI: ON' : 'VETO GEMINI: OFF'}
                       </button>
                     )}
 
@@ -983,82 +801,6 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
               )}
             </div>
 
-            {/* Open Positions Managed by Sweep Hunter */}
-            <div className="bg-black/60 p-3 rounded-lg border border-slate-800 space-y-2">
-              <div className="flex items-center justify-between pb-1.5 border-b border-slate-800 text-xs">
-                <span className="font-warfare font-bold text-white uppercase flex items-center gap-1.5">
-                  <Target className="w-4 h-4 text-cyan-400" />
-                  POSICIONES ABIERTAS SUPERVISADAS ({activeHunterPositions.length})
-                </span>
-                <span className="text-slate-400 text-[11px]">
-                  PnL No Realizado:{' '}
-                  <strong className={currentUnrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
-                    ${currentUnrealizedPnl.toFixed(2)} USDC
-                  </strong>
-                </span>
-              </div>
-
-              {activeHunterPositions.length > 0 ? (
-                <div className="space-y-2">
-                  {activeHunterPositions.map((pos) => (
-                    <div
-                      key={pos.id}
-                      className="p-2.5 rounded bg-black/80 border border-slate-800/90 flex flex-wrap items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`px-2 py-0.5 rounded font-extrabold text-[11px] ${
-                            pos.side === 'LONG'
-                              ? 'bg-emerald-950 text-emerald-300 border border-emerald-500'
-                              : 'bg-rose-950 text-rose-300 border border-rose-500'
-                          }`}
-                        >
-                          {pos.side} {pos.leverage}x
-                        </span>
-                        <div>
-                          <span className="font-bold text-white">{pos.symbol}</span>
-                          <span className="text-slate-400 text-[10px] block">
-                            Entrada: ${pos.entryPrice.toFixed(2)} | Mark: ${pos.markPrice.toFixed(2)}
-                          </span>
-                        </div>
-                      </div>
-
-                      {/* TP & SL targets */}
-                      <div className="text-[11px] space-y-0.5">
-                        <div className="text-emerald-400">TP: ${pos.takeProfit?.toFixed(2) || 'Sin TP'}</div>
-                        <div className="text-rose-400">SL: ${pos.stopLoss?.toFixed(2) || 'Sin SL'}</div>
-                      </div>
-
-                      {/* Realized / Unrealized PnL & Action */}
-                      <div className="flex items-center gap-3">
-                        <div className="text-right">
-                          <span
-                            className={`font-warfare text-sm font-extrabold block ${
-                              pos.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {pos.pnl >= 0 ? '+' : ''}${pos.pnl.toFixed(2)} ({pos.roe.toFixed(2)}%)
-                          </span>
-                          <span className="text-slate-500 text-[10px]">Margen: ${pos.margin} USDC</span>
-                        </div>
-
-                        <button
-                          onClick={() => onClosePosition(pos.id)}
-                          className="px-2.5 py-1 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600 text-rose-300 text-[10px] font-bold cursor-pointer transition-colors"
-                        >
-                          CERRAR AHORA
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-slate-500 text-xs py-2 text-center italic">
-                  No hay posiciones abiertas en este momento. La IA entrará cuando detecte una barrida con confluencia y el Oráculo lo autorice.
-                </p>
-              )}
-            </div>
-
             {/* Executed Trades History Table */}
             <div className="bg-black/60 p-3 rounded-lg border border-slate-800 space-y-2">
               <div className="flex items-center justify-between pb-1.5 border-b border-slate-800 text-xs">
@@ -1159,20 +901,9 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                 </span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {onOpenVault && (
-                  <button
-                    onClick={() => {
-                      tacticalAudio.playClick();
-                      onOpenVault();
-                    }}
-                    className="px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 text-black font-bold text-xs uppercase cursor-pointer transition-all flex items-center gap-1"
-                  >
-                    <Key className="w-3.5 h-3.5" />
-                    <span>WALLET / AGENT & VERIFICAR</span>
-                  </button>
-                )}
-              </div>
+              <span className="text-[10px] font-bold text-cyan-300 uppercase">
+                Gestión de Wallet / Agent L1 unificada en la barra superior
+              </span>
             </div>
           </div>
         )}

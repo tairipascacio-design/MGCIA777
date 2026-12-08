@@ -249,35 +249,47 @@ export const HeaderHUD: React.FC<HeaderHUDProps> = ({
             <span className="hidden sm:inline">RADIO IA</span>
           </button>
 
-          {/* METAMASK & WEB3 VAULT BUTTON */}
+          {/* SINGLE GLOBAL WALLET & AGENT L1 CONNECTION BUTTON */}
           <button
+            type="button"
             onClick={() => {
               tacticalAudio.playTabSwitch();
               onOpenVault();
             }}
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded border transition-all cursor-pointer ${
               walletState.isConnected
-                ? 'bg-[#091522] border-cyan-500/70 hover:border-cyan-400'
+                ? walletState.agentWallet?.privateKey
+                  ? 'bg-[#091522] border-emerald-500/70 hover:border-emerald-400'
+                  : 'bg-[#091522] border-amber-500/70 hover:border-amber-400'
                 : 'bg-gradient-to-r from-amber-600 to-amber-700 hover:from-amber-500 hover:to-amber-600 text-black border-amber-400 font-bold'
             }`}
+            title="Único punto de conexión para Wallet 0x y autorización de Agent L1 en Hyperliquid"
           >
             <span className="text-xs sm:text-sm">🦊</span>
             <div className="text-left font-mono-military">
               {walletState.isConnected ? (
                 <>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
                     <span className="text-[11px] font-bold text-white">
                       {walletState.address?.slice(0, 6)}...{walletState.address?.slice(-4)}
                     </span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                    <span
+                      className={`text-[9px] px-1 rounded font-bold ${
+                        walletState.agentWallet?.privateKey
+                          ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/50'
+                          : 'bg-amber-950 text-amber-300 border border-amber-500/50'
+                      }`}
+                    >
+                      {walletState.agentWallet?.privateKey ? 'AGENT L1 OK' : 'AGENT PENDIENTE'}
+                    </span>
                   </div>
                   <span className="text-[9px] text-cyan-300 block leading-none">
                     ${walletState.usdcBalance}
                   </span>
                 </>
               ) : (
-                <span className="text-[11px] font-warfare font-bold uppercase text-black">
-                  CONECTAR WALLET
+                <span className="text-[11px] font-warfare font-bold uppercase text-black whitespace-nowrap">
+                  WALLET / AGENT L1
                 </span>
               )}
             </div>
