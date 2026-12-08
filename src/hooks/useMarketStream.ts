@@ -172,7 +172,7 @@ const TIMEFRAME_MS: Record<'1m' | '5m' | '15m' | '1h' | '4h', number> = {
   '4h': 1000 * 60 * 60 * 160,
 };
 
-export function useMarketStream(initialSymbol = 'BTC-PERP') {
+export function useMarketStream(initialSymbol = 'BTC-PERP', sessionKey: string | null = 'default') {
   const [assets, setAssets] = useState<CryptoAsset[]>(INITIAL_ASSETS);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(initialSymbol);
   const [timeframe, setTimeframe] = useState<'1m' | '5m' | '15m' | '1h' | '4h'>(
@@ -238,6 +238,25 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
   const lastCandleFetchAtRef = useRef<number>(0);
   const lastOracleCandlesFetchAtRef = useRef<number>(0);
   const lastCtxFetchAtRef = useRef<number>(0);
+  const cloudWsRef = useRef<WebSocket | null>(null);
+  const sseRef = useRef<EventSource | null>(null);
+  const hlWsRef = useRef<WebSocket | null>(null);
+
+  const disconnectStreams = useCallback(() => {
+    try {
+      cloudWsRef.current?.close();
+    } catch {}
+    cloudWsRef.current = null;
+    try {
+      sseRef.current?.close();
+    } catch {}
+    sseRef.current = null;
+    try {
+      hlWsRef.current?.close();
+    } catch {}
+    hlWsRef.current = null;
+    setWsConnected(false);
+  }, []);
 
   // Vigila DATA_STALE en vivo (si pasan > 20s sin actualización real del feed, bloquea entradas)
   useEffect(() => {
@@ -610,6 +629,10 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
 
   // Persistent Cloud Stream: connects to /ws/ares-cloud AND /api/cloud/stream (SSE)
   useEffect(() => {
+    if (!sessionKey) {
+      disconnectStreams();
+      return;
+    }
     let closed = false;
     let cloudWs: WebSocket | null = null;
     let sse: EventSource | null = null;
@@ -627,6 +650,7 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
       if (closed || typeof EventSource === 'undefined') return;
       try {
         sse = new EventSource('/api/cloud/stream');
+        sseRef.current = sse;
         sse.addEventListener('snapshot', (ev: MessageEvent) => {
           try {
             applyCloudSnapshot(JSON.parse(ev.data));
@@ -655,6 +679,7 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
       try {
         const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         cloudWs = new WebSocket(`${wsProto}//${window.location.host}/ws/ares-cloud`);
+        cloudWsRef.current = cloudWs;
         cloudWs.onmessage = (event) => {
           try {
             const msg = JSON.parse(event.data);
@@ -692,14 +717,20 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
       try {
         cloudWs?.close();
       } catch {}
+      cloudWsRef.current = null;
       try {
         sse?.close();
       } catch {}
+      sseRef.current = null;
     };
-  }, [applyCloudSnapshot]);
+  }, [applyCloudSnapshot, disconnectStreams, sessionKey]);
 
   // Direct Real-Time Hyperliquid WebSocket stream (sub-second allMids, l2Book, live trades + 20s ping)
   useEffect(() => {
+    if (!sessionKey) {
+      setWsConnected(false);
+      return;
+    }
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
@@ -710,6 +741,7 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
       if (closedByCleanup) return;
       try {
         ws = new WebSocket('wss://api.hyperliquid.xyz/ws');
+        hlWsRef.current = ws;
 
         ws.onopen = () => {
           setWsConnected(true);
@@ -815,8 +847,9 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
       } catch {
         // ignore close error
       }
+      hlWsRef.current = null;
     };
-  }, [selectedSymbol, timeframe, applyMidsMap, parseHyperliquidBook]);
+  }, [selectedSymbol, timeframe, applyMidsMap, parseHyperliquidBook, sessionKey]);
 
   // Parallel High-Frequency Real REST Polling (1.2s mids/book, 4s active candles, 10s BTC 1H/15M Oracle candles)
   const fetchRealHyperliquidData = useCallback(async () => {
@@ -1002,5 +1035,6 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
     lastFeedUpdateAt,
     wsConnected,
     cloudTelemetry,
+    disconnectStreams,
   };
 }

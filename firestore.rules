@@ -1,0 +1,235 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && isOptionalString(data, 'displayName', 120)
+        && isOptionalString(data, 'photoURL', 512)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConfigMap(cfg) {
+      return cfg is map
+        && cfg.keys().hasAll(['signalTtlMs', 'isAiAutonomyEnabled', 'geminiVetoEnabled', 'maxLeverage', 'marginMode'])
+        && cfg.keys().hasOnly(['signalTtlMs', 'isAiAutonomyEnabled', 'geminiVetoEnabled', 'maxLeverage', 'marginMode'])
+        && cfg.signalTtlMs is number && cfg.signalTtlMs >= 5000 && cfg.signalTtlMs <= 60000
+        && cfg.isAiAutonomyEnabled is bool
+        && cfg.geminiVetoEnabled is bool
+        && cfg.maxLeverage is number && cfg.maxLeverage >= 1 && cfg.maxLeverage <= 50
+        && cfg.marginMode in ['ISOLATED', 'CROSS'];
+    }
+
+    function isValidPreferencesMap(prefs) {
+      return prefs is map
+        && prefs.keys().hasAll([
+          'selectedSymbol',
+          'timeframe',
+          'soundEnabled',
+          'scanlinesEnabled',
+          'voiceNarratorEnabled',
+          'backgroundModeEnabled'
+        ])
+        && prefs.keys().hasOnly([
+          'selectedSymbol',
+          'timeframe',
+          'soundEnabled',
+          'scanlinesEnabled',
+          'voiceNarratorEnabled',
+          'backgroundModeEnabled'
+        ])
+        && prefs.selectedSymbol is string && prefs.selectedSymbol.size() >= 3 && prefs.selectedSymbol.size() <= 32
+        && prefs.timeframe in ['1m', '5m', '15m', '1h', '4h']
+        && prefs.soundEnabled is bool
+        && prefs.scanlinesEnabled is bool
+        && prefs.voiceNarratorEnabled is bool
+        && prefs.backgroundModeEnabled is bool;
+    }
+
+    function isValidStrategiesMap(strats) {
+      return strats is map
+        && strats.keys().hasAll(['activeSkillIds', 'activeStrategyMode'])
+        && strats.keys().hasOnly(['activeSkillIds', 'activeStrategyMode'])
+        && strats.activeSkillIds is list
+        && strats.activeSkillIds.size() <= 100
+        && (strats.activeSkillIds.size() == 0 || (strats.activeSkillIds[0] is string && strats.activeSkillIds[0].size() <= 64))
+        && strats.activeStrategyMode is string
+        && strats.activeStrategyMode.size() >= 1
+        && strats.activeStrategyMode.size() <= 80;
+    }
+
+    function isValidAresXState(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'walletAddress',
+          'selectedProtocol',
+          'config',
+          'preferences',
+          'strategies',
+          'decisionHistory',
+          'tradeHistory',
+          'learningProfile',
+          'sessionStats',
+          'closedCount',
+          'totalRealizedPnl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'walletAddress',
+          'selectedProtocol',
+          'config',
+          'preferences',
+          'strategies',
+          'decisionHistory',
+          'tradeHistory',
+          'learningProfile',
+          'sessionStats',
+          'closedCount',
+          'totalRealizedPnl',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && (data.walletAddress == null || (data.walletAddress is string && data.walletAddress.size() <= 64))
+        && data.selectedProtocol in ['HYPERLIQUID', 'GMX_V2', 'DYDX']
+        && isValidConfigMap(data.config)
+        && isValidPreferencesMap(data.preferences)
+        && isValidStrategiesMap(data.strategies)
+        && data.decisionHistory is list
+        && data.decisionHistory.size() <= 50
+        && (data.decisionHistory.size() == 0 || data.decisionHistory[0] is map)
+        && data.tradeHistory is list
+        && data.tradeHistory.size() <= 100
+        && (data.tradeHistory.size() == 0 || data.tradeHistory[0] is map)
+        && data.learningProfile is map
+        && data.learningProfile.keys().size() <= 30
+        && data.sessionStats is map
+        && data.sessionStats.keys().size() <= 20
+        && data.closedCount is number && data.closedCount >= 0
+        && data.totalRealizedPnl is number
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Isolated User Profile Root (PII strictly restricted to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isEmailVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isEmailVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      // Isolated Per-User ARES-X Bot Memory (users/{uid}/aresx_state/main)
+      match /aresx_state/{stateId} {
+        allow get: if isValidId(userId)
+          && isValidId(stateId)
+          && stateId == 'main'
+          && isOwner(userId);
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && existing().uid == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(stateId)
+          && stateId == 'main'
+          && isEmailVerified()
+          && isOwner(userId)
+          && isValidAresXState(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid;
+        allow update: if isValidId(userId)
+          && isValidId(stateId)
+          && stateId == 'main'
+          && isEmailVerified()
+          && isOwner(userId)
+          && isValidAresXState(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/users/$(userId)).data.uid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'walletAddress',
+            'selectedProtocol',
+            'config',
+            'preferences',
+            'strategies',
+            'decisionHistory',
+            'tradeHistory',
+            'learningProfile',
+            'sessionStats',
+            'closedCount',
+            'totalRealizedPnl',
+            'updatedAt'
+          ]);
+        allow delete: if isValidId(userId)
+          && isValidId(stateId)
+          && stateId == 'main'
+          && isOwner(userId);
+      }
+    }
+  }
+}

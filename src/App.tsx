@@ -1,4 +1,17 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { Component, useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+import { auth } from './firebase';
+import { AuthGateScreen } from './components/AuthGateScreen';
+import {
+  AresXPersistedState,
+  ensureUserProfileDoc,
+  getUserScopedItem,
+  loadUserAresXState,
+  purgeLegacySharedStorage,
+  removeUserScopedItem,
+  saveUserAresXState,
+  setUserScopedItem,
+} from './services/userStateService';
 import { useMarketStream } from './hooks/useMarketStream';
 import { OrderSide, MarginMode, TradingSkill } from './types/trading';
 import { ProtocolId, Web3WalletState } from './types/protocols';
@@ -18,7 +31,12 @@ import { SweepHunterTab } from './components/SweepHunterTab';
 import { UnifiedL1CommandBar } from './components/UnifiedL1CommandBar';
 import { BtcOracleEngine, BtcOracleData, OracleVerdictType } from './services/btcOracleEngine';
 import { SweepDetectorEngine } from './services/sweepDetector';
-import { connectMetaMask, DEFAULT_WALLET_STATE, getEthereumProvider } from './utils/web3Wallet';
+import {
+  clearStoredAgentCredentials,
+  connectMetaMask,
+  DEFAULT_WALLET_STATE,
+  getEthereumProvider,
+} from './utils/web3Wallet';
 import { HyperliquidExchangeService } from './utils/hyperliquidExchange';
 import {
   EMPTY_ONCHAIN_SNAPSHOT,
@@ -44,9 +62,212 @@ import { useVoiceCommander } from './hooks/useVoiceCommander';
 import { SweepHunterTradeLog } from './types/sweepHunter';
 import { safeReadJson } from './utils/safeFetch';
 import { ARES_RISK_CONFIG } from './config/aresRiskConfig';
-import { AlertTriangle, CheckCircle, X, Mic, Layers, Coins, Volume2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle, X, Mic, Layers, Coins, Volume2, Crosshair, LogOut } from 'lucide-react';
+
+interface TacticalErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string | null;
+}
+
+class TacticalErrorBoundary extends Component<
+  { children: React.ReactNode },
+  TacticalErrorBoundaryState
+> {
+  state: TacticalErrorBoundaryState = { hasError: false, errorMessage: null };
+
+  static getDerivedStateFromError(error: Error): TacticalErrorBoundaryState {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Error inesperado en la terminal ARES-X.',
+    };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('ARES-X ErrorBoundary:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen w-full bg-[#04070b] text-slate-100 flex items-center justify-center p-4 font-mono-military">
+          <div className="max-w-md w-full bg-[#070d14] border border-rose-500/60 rounded-lg p-6 space-y-4">
+            <div className="flex items-center gap-2 text-rose-400 font-warfare font-bold uppercase text-sm">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <span>Falla Táctica Recuperable</span>
+            </div>
+            <p className="text-xs text-slate-300 break-words leading-relaxed">
+              {this.state.errorMessage}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => this.setState({ hasError: false, errorMessage: null })}
+                className="flex-1 py-2 px-3 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold uppercase cursor-pointer"
+              >
+                Reintentar
+              </button>
+              <button
+                type="button"
+                onClick={() => signOut(auth).catch(() => {})}
+                className="py-2 px-3 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold uppercase cursor-pointer"
+              >
+                Cerrar sesión
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export default function App() {
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [hydrationState, setHydrationState] = useState<{
+    uid: string;
+    persisted: AresXPersistedState | null;
+    hasExistingDoc: boolean;
+  } | null>(null);
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [hydrationAttempt, setHydrationAttempt] = useState<number>(0);
+
+  useEffect(() => {
+    purgeLegacySharedStorage();
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (!user) {
+        clearStoredAgentCredentials();
+        setHydrationState(null);
+        setHydrationError(null);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    if (!authUser) return;
+    let cancelled = false;
+    setHydrationError(null);
+    setHydrationState((prev) => (prev?.uid === authUser.uid ? prev : null));
+
+    (async () => {
+      try {
+        await ensureUserProfileDoc(authUser);
+        const persisted = await loadUserAresXState(authUser.uid);
+        if (!cancelled) {
+          setHydrationState({
+            uid: authUser.uid,
+            persisted,
+            hasExistingDoc: Boolean(persisted),
+          });
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          setHydrationError(err?.message || 'Error cargando memoria privada del usuario en Firestore.');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser, hydrationAttempt]);
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen w-full bg-[#04070b] text-slate-100 flex items-center justify-center p-4 font-mono-military">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <Crosshair className="w-8 h-8 text-cyan-400 animate-spin" style={{ animationDuration: '6s' }} />
+          <p className="text-xs text-cyan-300 uppercase tracking-widest">
+            VERIFICANDO SESIÓN ARES-X...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return <AuthGateScreen />;
+  }
+
+  if (hydrationError) {
+    return (
+      <div className="min-h-screen w-full bg-[#04070b] text-slate-100 flex items-center justify-center p-4 font-mono-military">
+        <div className="max-w-md w-full bg-[#070d14] border border-rose-500/60 rounded-lg p-6 space-y-4">
+          <div className="flex items-center gap-2 text-rose-400 font-warfare font-bold uppercase text-sm">
+            <AlertTriangle className="w-5 h-5 shrink-0" />
+            <span>Error de Sincronización Firestore</span>
+          </div>
+          <p className="text-xs text-slate-300 break-words leading-relaxed">{hydrationError}</p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setHydrationAttempt((n) => n + 1)}
+              className="flex-1 py-2 px-3 rounded bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold uppercase cursor-pointer"
+            >
+              Reintentar
+            </button>
+            <button
+              type="button"
+              onClick={() => signOut(auth).catch(() => {})}
+              className="flex items-center gap-1.5 py-2 px-3 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold uppercase cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Cerrar sesión</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!hydrationState || hydrationState.uid !== authUser.uid) {
+    return (
+      <div className="min-h-screen w-full bg-[#04070b] text-slate-100 flex items-center justify-center p-4 font-mono-military">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <Crosshair className="w-8 h-8 text-cyan-400 animate-spin" style={{ animationDuration: '6s' }} />
+          <p className="text-xs text-cyan-300 uppercase tracking-widest">
+            CARGANDO MEMORIA AISLADA ({authUser.email || authUser.uid})...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <TacticalErrorBoundary>
+      <AresTerminalWorkspace
+        key={authUser.uid}
+        authUser={authUser}
+        initialPersistedState={hydrationState.persisted}
+        hasExistingDocInitial={hydrationState.hasExistingDoc}
+      />
+    </TacticalErrorBoundary>
+  );
+}
+
+interface AresTerminalWorkspaceProps {
+  authUser: User;
+  initialPersistedState: AresXPersistedState | null;
+  hasExistingDocInitial: boolean;
+}
+
+function AresTerminalWorkspace({
+  authUser,
+  initialPersistedState,
+  hasExistingDocInitial,
+}: AresTerminalWorkspaceProps) {
+  const uid = authUser.uid;
+  const isLoggingOutRef = useRef<boolean>(false);
+  const hasExistingDocRef = useRef<boolean>(hasExistingDocInitial);
+  const lastSavedSignatureRef = useRef<string>('');
+
+  const initialSymbol = initialPersistedState?.preferences?.selectedSymbol || 'BTC-PERP';
+  const initialTimeframe = initialPersistedState?.preferences?.timeframe || '15m';
+
   // Live Market Stream
   const {
     assets,
@@ -69,37 +290,51 @@ export default function App() {
     lastFeedUpdateAt,
     wsConnected,
     cloudTelemetry,
-  } = useMarketStream('BTC-PERP');
+    disconnectStreams,
+  } = useMarketStream(initialSymbol, uid);
+
+  useEffect(() => {
+    if (initialTimeframe && initialTimeframe !== '15m') {
+      setTimeframe(initialTimeframe);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Main Workspace Tab: Chart vs BTC Oracle vs Sweeps/SFP Hunter (unified L1 system, zero duplicate Bot Pro tab)
   const [mainWorkspaceTab, setMainWorkspaceTab] = useState<'CHART' | 'ORACLE' | 'SWEEPS'>('CHART');
 
   // Protocol Engine Selection (Hyperliquid L1 Mainnet)
-  const [selectedProtocol, setSelectedProtocol] = useState<ProtocolId>('HYPERLIQUID');
+  const [selectedProtocol, setSelectedProtocol] = useState<ProtocolId>(() => {
+    const p = initialPersistedState?.selectedProtocol;
+    return p && (p === 'HYPERLIQUID' || p === 'GMX_V2' || p === 'DYDX') ? p : 'HYPERLIQUID';
+  });
 
-  // Web3 Wallet / MetaMask State
+  // Web3 Wallet / MetaMask State (ONLY public address may be cached per uid; Agent L1 stays in volatile RAM)
   const [walletState, setWalletState] = useState<Web3WalletState>(() => {
-    try {
-      const saved = typeof window !== 'undefined' ? localStorage.getItem('ares_imported_address') : null;
-      if (saved) {
-        return {
-          ...DEFAULT_WALLET_STATE,
-          address: saved,
-          isConnected: true,
-          isImported: true,
-          usdcBalance: '0.00 USDC',
-        };
-      }
-    } catch {
-      // Ignore storage restriction
+    const saved =
+      getUserScopedItem(uid, 'imported_address') ||
+      initialPersistedState?.walletAddress ||
+      null;
+    if (saved && /^0x[0-9a-fA-F]{40}$/.test(saved)) {
+      return {
+        ...DEFAULT_WALLET_STATE,
+        address: saved,
+        isConnected: true,
+        isImported: true,
+        usdcBalance: '0.00 USDC',
+      };
     }
     return DEFAULT_WALLET_STATE;
   });
 
   // 100% On-Chain Single Source of Truth Snapshot (Hyperliquid clearinghouseState ONLY — zero local positions)
   const [onChainSnapshot, setOnChainSnapshot] = useState<OnChainPositionsSnapshot>(EMPTY_ONCHAIN_SNAPSHOT);
-  const [closedCount, setClosedCount] = useState<number>(0);
-  const [totalRealizedPnl, setTotalRealizedPnl] = useState<number>(0);
+  const [closedCount, setClosedCount] = useState<number>(
+    () => initialPersistedState?.closedCount ?? 0
+  );
+  const [totalRealizedPnl, setTotalRealizedPnl] = useState<number>(
+    () => initialPersistedState?.totalRealizedPnl ?? 0
+  );
 
   // Circuit Breaker Equity Anchors (real L1 equity only) & 45s OMS Reconciliation Report
   const [dailyStartEquityUsd, setDailyStartEquityUsd] = useState<number>(0);
@@ -118,7 +353,17 @@ export default function App() {
   }, []);
 
   // Trading Skills state
-  const [skills, setSkills] = useState<TradingSkill[]>(TRADING_SKILLS_DATABASE);
+  const [skills, setSkills] = useState<TradingSkill[]>(() => {
+    const savedActive = initialPersistedState?.strategies?.activeSkillIds;
+    if (Array.isArray(savedActive)) {
+      const activeSet = new Set(savedActive);
+      return TRADING_SKILLS_DATABASE.map((s) => ({
+        ...s,
+        activeInRadar: activeSet.has(s.id),
+      }));
+    }
+    return TRADING_SKILLS_DATABASE;
+  });
 
   // AI Presets
   const [aiPreset, setAiPreset] = useState<{
@@ -225,17 +470,24 @@ export default function App() {
   );
 
   // UI Settings & Full-App Voice Narrator
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
-  const [scanlinesEnabled, setScanlinesEnabled] = useState<boolean>(true);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    const initial = initialPersistedState?.preferences?.soundEnabled ?? true;
+    tacticalAudio.isMuted = !initial;
+    return initial;
+  });
+  const [scanlinesEnabled, setScanlinesEnabled] = useState<boolean>(
+    () => initialPersistedState?.preferences?.scanlinesEnabled ?? true
+  );
   const [voiceNarratorEnabled, setVoiceNarratorEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('ares_voice_narrator');
-      const initial = saved === null ? true : saved === 'true';
+    if (typeof initialPersistedState?.preferences?.voiceNarratorEnabled === 'boolean') {
+      const initial = initialPersistedState.preferences.voiceNarratorEnabled;
       tacticalAudio.voiceNarratorEnabled = initial;
       return initial;
-    } catch {
-      return true;
     }
+    const saved = getUserScopedItem(uid, 'voice_narrator');
+    const initial = saved === null ? true : saved === 'true';
+    tacticalAudio.voiceNarratorEnabled = initial;
+    return initial;
   });
 
   const walletAddressRef = useRef<string | null>(walletState.address);
@@ -294,8 +546,9 @@ export default function App() {
   // Import or silently refresh wallet address (Hyperliquid L1 + Arbitrum One real sync)
   const handleImportWallet = useCallback(
     async (address: string, silent = false): Promise<boolean> => {
+      if (isLoggingOutRef.current) return false;
       if (!address || !address.trim()) {
-        localStorage.removeItem('ares_imported_address');
+        removeUserScopedItem(uid, 'imported_address');
         setWalletState({
           ...DEFAULT_WALLET_STATE,
         });
@@ -308,6 +561,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ address }),
         });
+        if (isLoggingOutRef.current) return false;
         const data = await safeReadJson(res, 'Wallet Sync');
         if (!res.ok) {
           throw new Error(data?.error || 'Error al sincronizar billetera');
@@ -320,7 +574,7 @@ export default function App() {
           maximumFractionDigits: 2,
         })} USDC`;
 
-        localStorage.setItem('ares_imported_address', data.address);
+        setUserScopedItem(uid, 'imported_address', data.address);
         const registeredAgents: any[] = Array.isArray(data?.hyperliquid?.registeredAgents)
           ? data.hyperliquid.registeredAgents
           : [];
@@ -395,7 +649,7 @@ export default function App() {
         return false;
       }
     },
-    []
+    [uid]
   );
 
   // Real-time background wallet & Hyperliquid positions sync every 4 seconds
@@ -408,9 +662,12 @@ export default function App() {
     return () => clearInterval(walletPoll);
   }, [walletState.address, walletState.isConnected, handleImportWallet]);
 
-  // Auto-sync saved or detected MetaMask account on load
+  // Auto-sync saved user address or detected MetaMask account on load
   useEffect(() => {
-    const saved = localStorage.getItem('ares_imported_address');
+    const saved =
+      getUserScopedItem(uid, 'imported_address') ||
+      initialPersistedState?.walletAddress ||
+      null;
     if (saved && saved.startsWith('0x') && saved.length === 42) {
       handleImportWallet(saved, true);
       return;
@@ -422,26 +679,35 @@ export default function App() {
         handleImportWallet(provider.selectedAddress, true);
       } else {
         provider.request?.({ method: 'eth_accounts' }).then((accs: string[]) => {
-          if (accs && accs[0]) {
+          if (!isLoggingOutRef.current && accs && accs[0]) {
             handleImportWallet(accs[0], true);
           }
         }).catch(() => {});
       }
 
-      provider.on?.('accountsChanged', (accounts: string[]) => {
+      const onAccountsChanged = (accounts: string[]) => {
+        if (isLoggingOutRef.current) return;
         if (!accounts || accounts.length === 0) {
           setWalletState((prev) => ({ ...prev, isConnected: false, address: null, isImported: false }));
-          localStorage.removeItem('ares_imported_address');
+          removeUserScopedItem(uid, 'imported_address');
         } else {
           handleImportWallet(accounts[0]);
         }
-      });
-      provider.on?.('chainChanged', (chainIdHex: string) => {
+      };
+      const onChainChanged = (chainIdHex: string) => {
+        if (isLoggingOutRef.current) return;
         const chainId = parseInt(chainIdHex, 16);
         setWalletState((prev) => ({ ...prev, chainId }));
-      });
+      };
+
+      provider.on?.('accountsChanged', onAccountsChanged);
+      provider.on?.('chainChanged', onChainChanged);
+      return () => {
+        provider.removeListener?.('accountsChanged', onAccountsChanged);
+        provider.removeListener?.('chainChanged', onChainChanged);
+      };
     }
-  }, [handleImportWallet]);
+  }, [handleImportWallet, initialPersistedState?.walletAddress, uid]);
 
   // Connect MetaMask handler
   const handleConnectWallet = async () => {
@@ -449,7 +715,7 @@ export default function App() {
       const state = await connectMetaMask();
       setWalletState((prev) => ({ ...prev, ...state }));
       if (state.address) {
-        localStorage.setItem('ares_imported_address', state.address);
+        setUserScopedItem(uid, 'imported_address', state.address);
       }
       tacticalAudio.playWalletSync();
       tacticalAudio.speakTacticalVoice('Billetera MetaMask conectada al terminal.');
@@ -463,7 +729,8 @@ export default function App() {
   };
 
   const handleDisconnectWallet = () => {
-    localStorage.removeItem('ares_imported_address');
+    removeUserScopedItem(uid, 'imported_address');
+    clearStoredAgentCredentials();
     setWalletState(DEFAULT_WALLET_STATE);
     setOnChainSnapshot((prev) => resolveOnChainPositionsSnapshot(prev, { type: 'DISCONNECT' }));
     tacticalAudio.playToggle(false);
@@ -488,9 +755,7 @@ export default function App() {
       const next = typeof force === 'boolean' ? force : !voiceNarratorEnabled;
       setVoiceNarratorEnabled(next);
       tacticalAudio.voiceNarratorEnabled = next;
-      try {
-        localStorage.setItem('ares_voice_narrator', String(next));
-      } catch {}
+      setUserScopedItem(uid, 'voice_narrator', String(next));
       tacticalAudio.playToggle(next);
       if (next) {
         tacticalAudio.speakTacticalVoice(
@@ -501,7 +766,7 @@ export default function App() {
         tacticalAudio.stopSpeaking();
       }
     },
-    [voiceNarratorEnabled]
+    [uid, voiceNarratorEnabled]
   );
 
   // Toggle skill active state in radar
@@ -832,6 +1097,8 @@ export default function App() {
     resetLearnedMemory,
     resetBotSession,
   } = useSweepHunterAutonomous({
+    uid,
+    hydratedUserState: initialPersistedState,
     assets,
     activeAsset,
     isLivePriceSynced,
@@ -867,63 +1134,152 @@ export default function App() {
     recordTradeRef.current = recordTradeEvent;
   }, [recordTradeEvent]);
 
-  // Hydrate protocol, realized stats, and saved wallet on boot (NEVER rehydrate local openPositions)
-  useEffect(() => {
-    let active = true;
-    fetch('/api/memory/state')
-      .then(async (r) => (r.ok ? await safeReadJson(r, 'Memory State') : null))
-      .then((mem) => {
-        if (!active || !mem) return;
-        if (mem.selectedProtocol && mem.selectedProtocol !== 'ARES_SIM') {
-          setSelectedProtocol(mem.selectedProtocol as ProtocolId);
+  // Background Keep-Alive (Worker Heartbeat + Silent Audio + MediaSession + WakeLock + Foreground Resync)
+  const keepAlive = useBackgroundKeepAlive({
+    uid,
+    onBackgroundTick: () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        if (!lastHiddenAtRef.current) {
+          lastHiddenAtRef.current = Date.now();
         }
-        if (typeof mem.closedCount === 'number') {
-          setClosedCount(mem.closedCount);
+        backgroundTickRef.current += 1;
+        updateOracleRef.current?.();
+        if (walletAddressRef.current && backgroundTickRef.current % 4 === 0) {
+          handleImportWallet(walletAddressRef.current, true);
         }
-        if (typeof mem.totalRealizedPnl === 'number') {
-          setTotalRealizedPnl(mem.totalRealizedPnl);
-        }
-        const savedLocal = localStorage.getItem('ares_imported_address');
-        if (!savedLocal && mem.walletAddress && mem.walletAddress.startsWith('0x')) {
-          handleImportWallet(mem.walletAddress, true);
-        }
-        memoryLoadedRef.current = true;
-      })
-      .catch(() => {
-        memoryLoadedRef.current = true;
-      });
-    return () => {
-      active = false;
-    };
-  }, [handleImportWallet]);
+      }
+    },
+    onResumeFromBackground: () => {
+      const hiddenDuration = lastHiddenAtRef.current ? Date.now() - lastHiddenAtRef.current : 0;
+      lastHiddenAtRef.current = 0;
+      updateOracleRef.current?.();
+      if (walletAddressRef.current) {
+        handleImportWallet(walletAddressRef.current, true);
+      }
+      if (hiddenDuration > 12000) {
+        tacticalAudio.playRadarPing();
+        tacticalAudio.speakTacticalVoice('Regresando a primer plano. Terminal resincronizada con Hyperliquid.');
+      }
+    },
+  });
 
-  // Persist operational metadata (openPositions forced to [] — 100% On-Chain Single Source of Truth)
   useEffect(() => {
-    if (!memoryLoadedRef.current) return;
+    if (typeof initialPersistedState?.preferences?.backgroundModeEnabled === 'boolean') {
+      keepAlive.setBackgroundModeEnabled(initialPersistedState.preferences.backgroundModeEnabled);
+      setUserScopedItem(
+        uid,
+        'background_mode',
+        String(initialPersistedState.preferences.backgroundModeEnabled)
+      );
+    }
+    memoryLoadedRef.current = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist user-isolated state EXCLUSIVELY to Firestore users/{uid}/aresx_state/main (NEVER private keys)
+  useEffect(() => {
+    if (!memoryLoadedRef.current || isLoggingOutRef.current) return;
+
+    const payload: Omit<AresXPersistedState, 'uid' | 'createdAt' | 'updatedAt'> = {
+      walletAddress: walletState.address,
+      selectedProtocol,
+      config: {
+        signalTtlMs,
+        isAiAutonomyEnabled,
+        geminiVetoEnabled,
+        maxLeverage: ARES_RISK_CONFIG.maxLeverage,
+        marginMode: ARES_RISK_CONFIG.marginMode,
+      },
+      preferences: {
+        selectedSymbol,
+        timeframe,
+        soundEnabled,
+        scanlinesEnabled,
+        voiceNarratorEnabled,
+        backgroundModeEnabled: keepAlive.backgroundModeEnabled,
+      },
+      strategies: {
+        activeSkillIds: skills.filter((s) => s.activeInRadar).map((s) => s.id),
+        activeStrategyMode: 'CEREBRO_UNICO_5_MOTORES',
+      },
+      decisionHistory,
+      tradeHistory: tradeLogs,
+      learningProfile,
+      sessionStats,
+      closedCount,
+      totalRealizedPnl,
+    };
+
+    const sig = JSON.stringify(payload);
+    if (lastSavedSignatureRef.current === sig) return;
+    if (hasExistingDocInitial && lastSavedSignatureRef.current === '') {
+      // Capture initial hydrated signature first so we avoid an unnecessary boot write
+      lastSavedSignatureRef.current = sig;
+      return;
+    }
+
     const timer = setTimeout(() => {
-      fetch('/api/memory/save-state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          walletAddress: walletState.address,
-          selectedProtocol,
-          usdcCombatBalance: walletState.usdcBalance,
-          closedCount,
-          totalRealizedPnl,
-          openPositions: [],
-          isAiAutonomyEnabled,
-        }),
-      }).catch(() => {});
-    }, 450);
+      if (isLoggingOutRef.current) return;
+      saveUserAresXState(uid, payload, hasExistingDocRef.current)
+        .then(() => {
+          hasExistingDocRef.current = true;
+          lastSavedSignatureRef.current = sig;
+        })
+        .catch((err) => {
+          console.error('Firestore persistence warning:', err);
+        });
+    }, 1200);
+
     return () => clearTimeout(timer);
   }, [
-    walletState.address,
-    walletState.usdcBalance,
-    selectedProtocol,
     closedCount,
-    totalRealizedPnl,
+    decisionHistory,
+    geminiVetoEnabled,
+    hasExistingDocInitial,
     isAiAutonomyEnabled,
+    keepAlive.backgroundModeEnabled,
+    learningProfile,
+    scanlinesEnabled,
+    selectedProtocol,
+    selectedSymbol,
+    sessionStats,
+    signalTtlMs,
+    skills,
+    soundEnabled,
+    timeframe,
+    totalRealizedPnl,
+    tradeLogs,
+    uid,
+    voiceNarratorEnabled,
+    walletState.address,
   ]);
+
+  const handleLogout = useCallback(async () => {
+    isLoggingOutRef.current = true;
+    try {
+      disconnectStreams();
+      fetch('/api/cloud/disarm', { method: 'POST' }).catch(() => {});
+      clearStoredAgentCredentials();
+      setWalletState(DEFAULT_WALLET_STATE);
+      setOnChainSnapshot(EMPTY_ONCHAIN_SNAPSHOT);
+      setClosedCount(0);
+      setTotalRealizedPnl(0);
+      setDailyStartEquityUsd(0);
+      setHighWaterMarkUsd(0);
+      setOmsReport(null);
+      setLastOmsSyncAt(null);
+      setAiPreset(null);
+      tacticalAudio.stopSpeaking();
+      tacticalAudio.stopSilentKeepAlive();
+      await signOut(auth);
+    } catch (err: any) {
+      isLoggingOutRef.current = false;
+      setTerminalNotice({
+        type: 'error',
+        message: `Error al cerrar sesión: ${err?.message || err}`,
+      });
+    }
+  }, [disconnectStreams]);
 
   const handleResetAllMemory = useCallback(async () => {
     await resetLearnedMemory();
@@ -1046,33 +1402,7 @@ export default function App() {
     walletState.agentWallet?.privateKey,
   ]);
 
-  // Background Keep-Alive (Worker Heartbeat + Silent Audio + MediaSession + WakeLock + Foreground Resync)
-  const keepAlive = useBackgroundKeepAlive({
-    onBackgroundTick: () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        if (!lastHiddenAtRef.current) {
-          lastHiddenAtRef.current = Date.now();
-        }
-        backgroundTickRef.current += 1;
-        updateOracleRef.current?.();
-        if (walletAddressRef.current && backgroundTickRef.current % 4 === 0) {
-          handleImportWallet(walletAddressRef.current, true);
-        }
-      }
-    },
-    onResumeFromBackground: () => {
-      const hiddenDuration = lastHiddenAtRef.current ? Date.now() - lastHiddenAtRef.current : 0;
-      lastHiddenAtRef.current = 0;
-      updateOracleRef.current?.();
-      if (walletAddressRef.current) {
-        handleImportWallet(walletAddressRef.current, true);
-      }
-      if (hiddenDuration > 12000) {
-        tacticalAudio.playRadarPing();
-        tacticalAudio.speakTacticalVoice('Regresando a primer plano. Terminal resincronizada con Hyperliquid.');
-      }
-    },
-  });
+
 
   // Spanish Voice Commander (talk to app & ask AI Commander hands-free)
   const voice = useVoiceCommander({
@@ -1240,6 +1570,13 @@ export default function App() {
         cloudWsConnected={cloudTelemetry.wsConnected}
         cloudArmed={cloudTelemetry.armedState.armed}
         activeTransportRoute={cloudTelemetry.transport.activeRoute}
+        authUser={{
+          uid: authUser.uid,
+          email: authUser.email,
+          displayName: authUser.displayName,
+          photoURL: authUser.photoURL,
+        }}
+        onSignOut={handleLogout}
       />
 
       {/* Voice Command & Background Keep-Alive Telemetry Strip */}

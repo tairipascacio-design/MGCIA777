@@ -3,46 +3,43 @@ import { Web3WalletState } from '../types/protocols';
 import { createAgentKeypair } from './hyperliquidExchange';
 import { safeReadJson } from './safeFetch';
 
-const AGENT_PK_STORAGE_KEY = 'ares_hl_agent_pk';
-const AGENT_ADDR_STORAGE_KEY = 'ares_hl_agent_addr';
+const LEGACY_AGENT_PK_STORAGE_KEY = 'ares_hl_agent_pk';
+const LEGACY_AGENT_ADDR_STORAGE_KEY = 'ares_hl_agent_addr';
 
-export function loadStoredAgentCredentials(): { address: string; privateKey: string } | null {
-  if (typeof window === 'undefined') return null;
+// Strict volatile RAM store: Agent L1 private keys are NEVER written to localStorage, sessionStorage, or Firestore
+let volatileAgentCredentials: { address: string; privateKey: string } | null = null;
+
+function purgeLegacyAgentStorage() {
+  if (typeof window === 'undefined') return;
   try {
-    const pk = localStorage.getItem(AGENT_PK_STORAGE_KEY);
-    const addr = localStorage.getItem(AGENT_ADDR_STORAGE_KEY);
-    if (pk && addr && addr.startsWith('0x')) {
-      return { address: addr, privateKey: pk };
-    }
+    window.localStorage?.removeItem(LEGACY_AGENT_ADDR_STORAGE_KEY);
+    window.localStorage?.removeItem(LEGACY_AGENT_PK_STORAGE_KEY);
+    window.sessionStorage?.removeItem(LEGACY_AGENT_ADDR_STORAGE_KEY);
+    window.sessionStorage?.removeItem(LEGACY_AGENT_PK_STORAGE_KEY);
   } catch {
     // Ignore storage restriction
   }
-  return null;
+}
+
+purgeLegacyAgentStorage();
+
+export function loadStoredAgentCredentials(): { address: string; privateKey: string } | null {
+  return volatileAgentCredentials ? { ...volatileAgentCredentials } : null;
 }
 
 export function saveStoredAgentCredentials(address: string, privateKey: string) {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.setItem(AGENT_ADDR_STORAGE_KEY, address);
-    localStorage.setItem(AGENT_PK_STORAGE_KEY, privateKey);
-  } catch {
-    // Ignore storage restriction
+  if (address && address.startsWith('0x') && privateKey) {
+    volatileAgentCredentials = { address, privateKey };
   }
+  purgeLegacyAgentStorage();
 }
 
 export function clearStoredAgentCredentials() {
-  if (typeof window === 'undefined') return;
-  try {
-    localStorage.removeItem(AGENT_ADDR_STORAGE_KEY);
-    localStorage.removeItem(AGENT_PK_STORAGE_KEY);
-  } catch {
-    // Ignore storage restriction
-  }
+  volatileAgentCredentials = null;
+  purgeLegacyAgentStorage();
 }
 
-const storedAgent = loadStoredAgentCredentials();
-
-// Default initial wallet state (zero fake balances!)
+// Default initial wallet state (zero fake balances, zero persisted agent keys!)
 export const DEFAULT_WALLET_STATE: Web3WalletState = {
   isConnected: false,
   address: null,
@@ -55,15 +52,7 @@ export const DEFAULT_WALLET_STATE: Web3WalletState = {
   isAuthorized: false,
   isImported: false,
   hyperliquidState: null,
-  agentWallet: storedAgent
-    ? {
-        address: storedAgent.address,
-        privateKey: storedAgent.privateKey,
-        isAuthorized: true,
-        spendingLimitUsdc: 25000,
-        expiresInHours: 24,
-      }
-    : null,
+  agentWallet: null,
 };
 
 // Chain ID to human name mapping

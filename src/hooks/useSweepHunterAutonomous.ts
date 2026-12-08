@@ -32,6 +32,20 @@ import {
   evaluateGlobalFiveEngineSignal,
 } from '../config/aresRiskConfig';
 import type { CloudTelemetryState, GlobalUniverseStats } from './useMarketStream';
+import {
+  getUserScopedItem,
+  setUserScopedItem,
+  type AresXPersistedState,
+} from '../services/userStateService';
+import {
+  CLIENT_ENGINE_STARTED_AT,
+  collectBotRegistriesClient,
+  computeAdaptiveLearningProfileClient,
+  computeBotSessionStatsClient,
+  extractOidFromTxHashClient,
+  hydrateTradesFromHyperliquidFillsClient,
+  normalizeCloidClient,
+} from '../utils/tacticalLearning';
 
 export const DEFAULT_ADAPTIVE_LEARNING_PROFILE: AdaptiveLearningProfile = {
   totalTradesRecorded: 0,
@@ -57,6 +71,8 @@ export const DEFAULT_ADAPTIVE_LEARNING_PROFILE: AdaptiveLearningProfile = {
 };
 
 interface UseSweepHunterAutonomousProps {
+  uid: string;
+  hydratedUserState?: AresXPersistedState | null;
   assets: CryptoAsset[];
   activeAsset: CryptoAsset;
   isLivePriceSynced: boolean;
@@ -94,6 +110,8 @@ interface UseSweepHunterAutonomousProps {
 }
 
 export function useSweepHunterAutonomous({
+  uid,
+  hydratedUserState,
   assets,
   activeAsset,
   isLivePriceSynced,
@@ -116,32 +134,15 @@ export function useSweepHunterAutonomous({
 }: UseSweepHunterAutonomousProps) {
   // Autonomy switch state: ON / OFF (OFF NEVER closes open positions)
   const [isAiAutonomyEnabled, setIsAiAutonomyEnabled] = useState<boolean>(() => {
-    try {
-      if (typeof window === 'undefined') return false;
-      return localStorage.getItem('ares_ai_autonomy_enabled') === 'true';
-    } catch {
-      return false;
-    }
+    return getUserScopedItem(uid, 'ai_autonomy_enabled') === 'true';
   });
   const [autonomousStatus, setAutonomousStatus] = useState<AutonomousAiStatus>(() => {
-    try {
-      if (typeof window !== 'undefined' && localStorage.getItem('ares_ai_autonomy_enabled') === 'true') {
-        return 'MONITORING';
-      }
-    } catch {
-      // Ignore storage error
-    }
-    return 'OFF';
+    return getUserScopedItem(uid, 'ai_autonomy_enabled') === 'true' ? 'MONITORING' : 'OFF';
   });
 
   // Optional Gemini Veto Filter (default OFF -> $0 Gemini API cost during live trading)
   const [geminiVetoEnabled, setGeminiVetoEnabled] = useState<boolean>(() => {
-    try {
-      if (typeof window === 'undefined') return false;
-      return localStorage.getItem('ares_gemini_veto_enabled') === 'true';
-    } catch {
-      return false;
-    }
+    return getUserScopedItem(uid, 'gemini_veto_enabled') === 'true';
   });
 
   // Persisted trade logs, decision history, adaptive learning profile, bot session stats, and shield activity
@@ -151,6 +152,9 @@ export function useSweepHunterAutonomous({
   const [learningProfile, setLearningProfile] = useState<AdaptiveLearningProfile>(
     DEFAULT_ADAPTIVE_LEARNING_PROFILE
   );
+  const sessionStartedAtRef = useRef<number>(CLIENT_ENGINE_STARTED_AT);
+  const botCloidsRef = useRef<string[]>([]);
+  const botOidsRef = useRef<number[]>([]);
   const [sessionStats, setSessionStats] = useState<BotSessionStats>(() => ({
     engineStartedAt: Date.now(),
     sessionStartedAt: Date.now(),
@@ -260,45 +264,55 @@ export function useSweepHunterAutonomous({
     ]
   );
 
-  // Hydrate persisted trade memory & adaptive learning on mount
+  const hydratedAppliedRef = useRef<boolean>(false);
+
+  // Hydrate isolated user memory from Firestore users/{uid}/aresx_state/main (NEVER shared /api/memory/*)
   useEffect(() => {
-    let active = true;
-    fetch('/api/memory/state')
-      .then((res) => (res.ok ? safeReadJson(res, 'Memoria Estado') : null))
-      .then((data) => {
-        if (!active || !data) return;
-        if (Array.isArray(data.tradeHistory)) {
-          setTradeLogs(data.tradeHistory);
-        }
-        if (Array.isArray(data.decisionHistory)) {
-          setDecisionHistory(data.decisionHistory);
-          if (data.decisionHistory.length > 0) {
-            setLastDecision(data.decisionHistory[0]);
-          }
-        }
-        if (data.learningProfile) {
-          setLearningProfile(data.learningProfile);
-        }
-        if (data.sessionStats) {
-          setSessionStats(data.sessionStats);
-        }
-        if (typeof data.isAiAutonomyEnabled === 'boolean') {
-          const savedLocal = localStorage.getItem('ares_ai_autonomy_enabled');
-          if (savedLocal === null) {
-            setIsAiAutonomyEnabled(data.isAiAutonomyEnabled);
-            localStorage.setItem('ares_ai_autonomy_enabled', String(data.isAiAutonomyEnabled));
-            setAutonomousStatus(data.isAiAutonomyEnabled ? 'MONITORING' : 'OFF');
-          }
-        }
-      })
-      .catch((err) => console.warn('Could not hydrate AI memory:', err));
+    if (!hydratedUserState || hydratedAppliedRef.current) return;
+    hydratedAppliedRef.current = true;
 
-    return () => {
-      active = false;
-    };
-  }, []);
+    const nextTrades = Array.isArray(hydratedUserState.tradeHistory)
+      ? hydratedUserState.tradeHistory
+      : [];
+    const nextDecisions = Array.isArray(hydratedUserState.decisionHistory)
+      ? hydratedUserState.decisionHistory
+      : [];
+    const nextSessionStart = Math.max(
+      CLIENT_ENGINE_STARTED_AT,
+      Number(hydratedUserState.sessionStats?.sessionStartedAt || CLIENT_ENGINE_STARTED_AT)
+    );
+    sessionStartedAtRef.current = nextSessionStart;
 
-  // Auto-hydrate Memoria & Aprendizaje from real Hyperliquid userFills whenever fills arrive/update
+    const regs = collectBotRegistriesClient(nextTrades, botCloidsRef.current, botOidsRef.current);
+    botCloidsRef.current = regs.botCloids;
+    botOidsRef.current = regs.botOids;
+
+    setTradeLogs(nextTrades);
+    setDecisionHistory(nextDecisions);
+    setLastDecision(nextDecisions[0] || null);
+    setLearningProfile(
+      hydratedUserState.learningProfile || computeAdaptiveLearningProfileClient(nextTrades)
+    );
+    setSessionStats(
+      hydratedUserState.sessionStats ||
+        computeBotSessionStatsClient(nextTrades, nextSessionStart, regs.botCloids, regs.botOids)
+    );
+
+    if (typeof hydratedUserState.config?.signalTtlMs === 'number') {
+      setSignalTtlMsState(clampSignalTtlMs(hydratedUserState.config.signalTtlMs));
+    }
+    if (typeof hydratedUserState.config?.geminiVetoEnabled === 'boolean') {
+      setGeminiVetoEnabled(hydratedUserState.config.geminiVetoEnabled);
+      setUserScopedItem(uid, 'gemini_veto_enabled', String(hydratedUserState.config.geminiVetoEnabled));
+    }
+    if (typeof hydratedUserState.config?.isAiAutonomyEnabled === 'boolean') {
+      setIsAiAutonomyEnabled(hydratedUserState.config.isAiAutonomyEnabled);
+      setUserScopedItem(uid, 'ai_autonomy_enabled', String(hydratedUserState.config.isAiAutonomyEnabled));
+      setAutonomousStatus(hydratedUserState.config.isAiAutonomyEnabled ? 'MONITORING' : 'OFF');
+    }
+  }, [hydratedUserState, uid]);
+
+  // Auto-hydrate Memoria & Aprendizaje from real Hyperliquid userFills into isolated per-user state
   useEffect(() => {
     const fills = walletState.hyperliquidState?.recentFills;
     if (!Array.isArray(fills) || fills.length === 0) return;
@@ -309,7 +323,6 @@ export function useSweepHunterAutonomous({
     if (sig === prevSig) return;
     lastSyncedFillsSigRef.current = sig;
 
-    // If a brand-new real Hyperliquid closing fill arrives after initial load, trigger cha-ching & voice report!
     if (prevSig) {
       const closedPnl = parseFloat(latestFill.closedPnl || '0') || 0;
       const fee = parseFloat(latestFill.fee || '0') || 0;
@@ -332,136 +345,124 @@ export function useSweepHunterAutonomous({
       }
     }
 
-    fetch('/api/memory/sync-fills', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fills }),
-    })
-      .then((res) => (res.ok ? safeReadJson(res, 'Sync Fills L1') : null))
-      .then((data) => {
-        if (!data) return;
-        if (Array.isArray(data.tradeHistory)) {
-          setTradeLogs(data.tradeHistory);
-        }
-        if (data.learningProfile) {
-          setLearningProfile(data.learningProfile);
-        }
-        if (data.sessionStats) {
-          setSessionStats(data.sessionStats);
-        }
-      })
-      .catch(() => {});
+    setTradeLogs((prev) => {
+      const { mergedHistory, addedCount } = hydrateTradesFromHyperliquidFillsClient(prev, fills, {
+        sessionStartedAt: sessionStartedAtRef.current,
+        botCloids: botCloidsRef.current,
+        botOids: botOidsRef.current,
+      });
+      if (addedCount > 0) {
+        const regs = collectBotRegistriesClient(mergedHistory, botCloidsRef.current, botOidsRef.current);
+        botCloidsRef.current = regs.botCloids;
+        botOidsRef.current = regs.botOids;
+        setLearningProfile(computeAdaptiveLearningProfileClient(mergedHistory));
+        setSessionStats(
+          computeBotSessionStatsClient(
+            mergedHistory,
+            sessionStartedAtRef.current,
+            regs.botCloids,
+            regs.botOids
+          )
+        );
+      }
+      return mergedHistory;
+    });
   }, [walletState.hyperliquidState?.recentFills]);
 
-  // Persist a trade open/close event and recompute AI adaptive weights on backend
+  // Persist a trade open/close event and recompute AI adaptive weights in isolated per-user state
   const recordTradeEvent = useCallback(async (trade: SweepHunterTradeLog) => {
-    setTradeLogs((prev) => {
-      const idx = prev.findIndex((t) => t.id === trade.id);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = { ...next[idx], ...trade };
-        return next;
-      }
-      return [trade, ...prev.slice(0, 199)];
-    });
+    const normCloid = normalizeCloidClient(trade.cloid);
+    const parsedOid = trade.oid || extractOidFromTxHashClient(trade.txHash);
+    const isBotTrade =
+      trade.source === 'AUTONOMOUS_AI' && (Boolean(normCloid) || Boolean(trade.isBotSession));
+    const enrichedTrade: SweepHunterTradeLog = {
+      ...trade,
+      cloid: normCloid || trade.cloid,
+      oid: parsedOid,
+      isBotSession:
+        typeof trade.isBotSession === 'boolean'
+          ? trade.isBotSession
+          : isBotTrade && Number(trade.closedAt || trade.timestamp || 0) >= sessionStartedAtRef.current,
+    };
 
-    try {
-      const res = await fetch('/api/memory/record-trade', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trade }),
-      });
-      if (res.ok) {
-        const data = await safeReadJson(res, 'Registro Trade');
-        if (data.learningProfile) {
-          setLearningProfile(data.learningProfile);
-        }
-        if (data.sessionStats) {
-          setSessionStats(data.sessionStats);
-        }
-        if (Array.isArray(data.tradeHistory)) {
-          setTradeLogs(data.tradeHistory);
-        }
-      }
-    } catch (err) {
-      console.warn('Could not persist trade event:', err);
+    if (isBotTrade && normCloid && !botCloidsRef.current.includes(normCloid)) {
+      botCloidsRef.current = [...botCloidsRef.current, normCloid].slice(-300);
     }
+    if (isBotTrade && parsedOid && !botOidsRef.current.includes(parsedOid)) {
+      botOidsRef.current = [...botOidsRef.current, parsedOid].slice(-300);
+    }
+
+    setTradeLogs((prev) => {
+      const idx = prev.findIndex((t) => t.id === enrichedTrade.id);
+      let next: SweepHunterTradeLog[];
+      if (idx >= 0) {
+        next = [...prev];
+        next[idx] = { ...next[idx], ...enrichedTrade };
+      } else {
+        next = [enrichedTrade, ...prev.slice(0, 99)];
+      }
+      const regs = collectBotRegistriesClient(next, botCloidsRef.current, botOidsRef.current);
+      botCloidsRef.current = regs.botCloids;
+      botOidsRef.current = regs.botOids;
+      setLearningProfile(computeAdaptiveLearningProfileClient(next));
+      setSessionStats(
+        computeBotSessionStatsClient(next, sessionStartedAtRef.current, regs.botCloids, regs.botOids)
+      );
+      return next;
+    });
   }, []);
 
-  // Persist a decision event to backend
+  // Persist a decision event into isolated per-user state
   const recordDecisionEvent = useCallback(async (decision: SweepHunterDecision) => {
     setLastDecision(decision);
     setDecisionHistory((prev) => {
       const filtered = prev.filter((d) => d.id !== decision.id);
       return [decision, ...filtered.slice(0, 49)];
     });
-
-    try {
-      await fetch('/api/memory/record-decision', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision }),
-      });
-    } catch {
-      // silent background sync
-    }
   }, []);
 
-  // Reset all learned AI memory
+  // Reset all learned AI memory for the active user
   const resetLearnedMemory = useCallback(async () => {
-    try {
-      const res = await fetch('/api/memory/reset', { method: 'POST' });
-      if (res.ok) {
-        const data = await safeReadJson(res, 'Reset Memoria');
-        setTradeLogs(data.memory?.tradeHistory || []);
-        setDecisionHistory(data.memory?.decisionHistory || []);
-        setLastDecision(null);
-        setLearningProfile(data.memory?.learningProfile || DEFAULT_ADAPTIVE_LEARNING_PROFILE);
-        if (data.memory?.sessionStats) {
-          setSessionStats(data.memory.sessionStats);
-        }
-        lastSyncedFillsSigRef.current = '';
-        tacticalAudio.playClick();
-      }
-    } catch (err) {
-      console.warn('Failed resetting memory:', err);
-    }
+    sessionStartedAtRef.current = Date.now();
+    botCloidsRef.current = [];
+    botOidsRef.current = [];
+    setTradeLogs([]);
+    setDecisionHistory([]);
+    setLastDecision(null);
+    setLearningProfile(DEFAULT_ADAPTIVE_LEARNING_PROFILE);
+    setSessionStats(computeBotSessionStatsClient([], sessionStartedAtRef.current, [], []));
+    lastSyncedFillsSigRef.current = '';
+    tacticalAudio.playClick();
   }, []);
 
-  // Reset only bot session scoreboard boundary (ENGINE_START) while preserving adaptive learning
+  // Reset only bot session scoreboard boundary while preserving adaptive learning
   const resetBotSession = useCallback(async () => {
-    try {
-      const res = await fetch('/api/memory/session-reset', { method: 'POST' });
-      if (res.ok) {
-        const data = await safeReadJson(res, 'Reset Sesión Bot');
-        if (data.sessionStats) {
-          setSessionStats(data.sessionStats);
-        }
-        tacticalAudio.playClick();
-      }
-    } catch (err) {
-      console.warn('Failed resetting bot session:', err);
-    }
+    sessionStartedAtRef.current = Date.now();
+    setSessionStats(
+      computeBotSessionStatsClient(
+        tradeLogsRef.current,
+        sessionStartedAtRef.current,
+        botCloidsRef.current,
+        botOidsRef.current
+      )
+    );
+    tacticalAudio.playClick();
   }, []);
 
   const toggleGeminiVeto = useCallback(() => {
     setGeminiVetoEnabled((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem('ares_gemini_veto_enabled', String(next));
-      } catch {
-        // ignore storage error
-      }
+      setUserScopedItem(uid, 'gemini_veto_enabled', String(next));
       tacticalAudio.playToggle(next);
       return next;
     });
-  }, []);
+  }, [uid]);
 
   // Toggle autonomy switch ON / OFF (OFF NEVER closes open positions)
   const toggleAiAutonomy = useCallback(() => {
     setIsAiAutonomyEnabled((prev) => {
       const next = !prev;
-      localStorage.setItem('ares_ai_autonomy_enabled', String(next));
+      setUserScopedItem(uid, 'ai_autonomy_enabled', String(next));
       tacticalAudio.playToggle(next);
       if (next) {
         if (!oracleData.gate.allowLong && !oracleData.gate.allowShort) {
@@ -485,7 +486,7 @@ export function useSweepHunterAutonomous({
       }
       return next;
     });
-  }, [oracleData.gate.allowLong, oracleData.gate.allowShort]);
+  }, [oracleData.gate.allowLong, oracleData.gate.allowShort, uid]);
 
   // Narrate & play arcade sweep alert when Unified Brain detects an authorized actionable consensus
   useEffect(() => {

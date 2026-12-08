@@ -16,6 +16,8 @@ import {
   Coins,
   Layers,
   Speech,
+  LogOut,
+  User as UserIcon,
 } from 'lucide-react';
 import { Web3WalletState, ProtocolId, PROTOCOLS } from '../types/protocols';
 import { tacticalAudio } from '../utils/audio';
@@ -48,6 +50,13 @@ interface HeaderHUDProps {
   cloudWsConnected?: boolean;
   cloudArmed?: boolean;
   activeTransportRoute?: string;
+  authUser?: {
+    uid: string;
+    email: string | null;
+    displayName: string | null;
+    photoURL: string | null;
+  } | null;
+  onSignOut?: () => void;
 }
 
 export const HeaderHUD: React.FC<HeaderHUDProps> = ({
@@ -76,6 +85,8 @@ export const HeaderHUD: React.FC<HeaderHUDProps> = ({
   cloudWsConnected = false,
   cloudArmed = false,
   activeTransportRoute = 'WS_PERSISTENT',
+  authUser,
+  onSignOut,
 }) => {
   const currentProto = PROTOCOLS[selectedProtocol] || PROTOCOLS.HYPERLIQUID;
   const anyWsLive = wsConnected || cloudWsConnected;
@@ -382,6 +393,45 @@ export const HeaderHUD: React.FC<HeaderHUDProps> = ({
               <Eye className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {/* Authenticated Google User & Discrete Sign Out */}
+          {authUser && onSignOut && (
+            <div className="flex items-center gap-1.5 border-l border-slate-800 pl-1.5 ml-0.5">
+              <div
+                className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-black/50 border border-slate-800 max-w-[170px]"
+                title={authUser.email || authUser.displayName || authUser.uid}
+              >
+                {authUser.photoURL ? (
+                  <img
+                    src={authUser.photoURL}
+                    alt={authUser.displayName || 'Usuario'}
+                    className="w-5 h-5 rounded-full border border-cyan-500/50 object-cover shrink-0"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <div className="w-5 h-5 rounded-full bg-cyan-950 border border-cyan-500/40 flex items-center justify-center shrink-0">
+                    <UserIcon className="w-3 h-3 text-cyan-300" />
+                  </div>
+                )}
+                <span className="hidden md:inline text-[10px] font-mono-military text-slate-300 truncate">
+                  {authUser.email || authUser.displayName || 'Operador'}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  tacticalAudio.playClick();
+                  onSignOut();
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-black/60 hover:bg-rose-950/80 border border-slate-700 hover:border-rose-500/60 text-slate-300 hover:text-rose-200 text-[10px] font-mono-military transition-colors cursor-pointer whitespace-nowrap"
+                title="Cerrar sesión y limpiar RAM / Agent L1"
+              >
+                <LogOut className="w-3 h-3" />
+                <span className="hidden sm:inline">Cerrar sesión</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </header>

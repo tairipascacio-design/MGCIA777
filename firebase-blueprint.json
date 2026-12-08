@@ -1,0 +1,140 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user root profile for ARES-X isolated multi-user storage (PII strictly owner-only).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email.",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Google account display name.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Google avatar URL.",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user profile was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last login/profile refresh."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "AresXUserState": {
+      "title": "AresXUserState",
+      "description": "Isolated per-user ARES-X bot memory, configurations, strategies, preferences, AI decision history, and public wallet address (never stores private keys or Agent L1 secrets).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "walletAddress": {
+          "type": "string",
+          "description": "Public 0x Ethereum/Arbitrum/Hyperliquid address (nullable in runtime, max 64 chars).",
+          "maxLength": 64
+        },
+        "selectedProtocol": {
+          "type": "string",
+          "enum": ["HYPERLIQUID", "GMX_V2", "DYDX"],
+          "description": "Selected futures execution protocol."
+        },
+        "config": {
+          "type": "object",
+          "description": "Bot execution and risk configuration (signalTtlMs, isAiAutonomyEnabled, geminiVetoEnabled, maxLeverage, marginMode)."
+        },
+        "preferences": {
+          "type": "object",
+          "description": "UI and HUD preferences (selectedSymbol, timeframe, soundEnabled, scanlinesEnabled, voiceNarratorEnabled, backgroundModeEnabled)."
+        },
+        "strategies": {
+          "type": "object",
+          "description": "Active tactical skills and strategy mode settings."
+        },
+        "decisionHistory": {
+          "type": "array",
+          "description": "Bounded AI decision log (max 50 items)."
+        },
+        "tradeHistory": {
+          "type": "array",
+          "description": "Bounded trade log history (max 100 items)."
+        },
+        "learningProfile": {
+          "type": "object",
+          "description": "Adaptive learning profile computed from closed trades."
+        },
+        "sessionStats": {
+          "type": "object",
+          "description": "Bot session scoreboard statistics."
+        },
+        "closedCount": {
+          "type": "number",
+          "description": "Total closed trades counter."
+        },
+        "totalRealizedPnl": {
+          "type": "number",
+          "description": "Cumulative realized PnL in USDC."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": [
+        "uid",
+        "selectedProtocol",
+        "config",
+        "preferences",
+        "strategies",
+        "decisionHistory",
+        "tradeHistory",
+        "learningProfile",
+        "sessionStats",
+        "closedCount",
+        "totalRealizedPnl",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user identity document gated strictly to request.auth.uid == userId."
+    },
+    "/users/{userId}/aresx_state/{stateId}": {
+      "schema": { "$ref": "#/entities/AresXUserState" },
+      "description": "Per-user isolated ARES-X bot memory (document ID 'main') gated strictly to request.auth.uid == userId."
+    }
+  }
+}

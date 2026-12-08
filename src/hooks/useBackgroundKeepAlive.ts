@@ -1,23 +1,22 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { tacticalAudio } from '../utils/audio';
 import { TacticalNotificationService } from '../utils/browserNotifications';
+import { getUserScopedItem, setUserScopedItem } from '../services/userStateService';
 
 interface UseBackgroundKeepAliveProps {
+  uid?: string | null;
   onResumeFromBackground?: () => void;
   onBackgroundTick?: () => void;
 }
 
 export function useBackgroundKeepAlive({
+  uid = null,
   onResumeFromBackground,
   onBackgroundTick,
 }: UseBackgroundKeepAliveProps = {}) {
   const [backgroundModeEnabled, setBackgroundModeEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem('ares_background_mode');
-      return saved === null ? true : saved === 'true';
-    } catch {
-      return true;
-    }
+    const saved = getUserScopedItem(uid, 'background_mode');
+    return saved === null ? true : saved === 'true';
   });
   const [isInBackground, setIsInBackground] = useState<boolean>(
     typeof document !== 'undefined' ? document.visibilityState === 'hidden' : false
@@ -87,9 +86,7 @@ export function useBackgroundKeepAlive({
     async (forceState?: boolean) => {
       const next = typeof forceState === 'boolean' ? forceState : !backgroundModeEnabled;
       setBackgroundModeEnabled(next);
-      try {
-        localStorage.setItem('ares_background_mode', String(next));
-      } catch {}
+      setUserScopedItem(uid, 'background_mode', String(next));
 
       tacticalAudio.playToggle(next);
       if (next) {
@@ -113,7 +110,7 @@ export function useBackgroundKeepAlive({
       }
       return next;
     },
-    [activateMediaAndAudioKeepAlive, backgroundModeEnabled, releaseWakeLock, requestWakeLock]
+    [activateMediaAndAudioKeepAlive, backgroundModeEnabled, releaseWakeLock, requestWakeLock, uid]
   );
 
   // Unlock silent audio keep-alive on first user gesture whenever backgroundModeEnabled is true
@@ -215,6 +212,7 @@ export function useBackgroundKeepAlive({
 
   return {
     backgroundModeEnabled,
+    setBackgroundModeEnabled,
     toggleBackgroundMode,
     isInBackground,
     wakeLockActive,
